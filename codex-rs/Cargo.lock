@@ -2394,7 +2394,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "similar",
+ "similar 3.2.1",
  "strum_macros 0.28.0",
  "tempfile",
  "thiserror 2.0.18",
@@ -2516,7 +2516,7 @@ dependencies = [
  "codex-utils-cargo-bin",
  "codex-utils-path-uri",
  "pretty_assertions",
- "similar",
+ "similar 3.2.1",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -3208,7 +3208,7 @@ dependencies = [
  "serial_test",
  "sha1 0.10.6",
  "shlex",
- "similar",
+ "similar 3.2.1",
  "sys-locale",
  "tempfile",
  "test-case",
@@ -3804,7 +3804,7 @@ dependencies = [
  "regex",
  "schemars 0.8.22",
  "serde",
- "similar",
+ "similar 3.2.1",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -10194,7 +10194,7 @@ dependencies = [
  "once_cell",
  "regex",
  "serde",
- "similar",
+ "similar 2.7.0",
  "tempfile",
 ]
 
@@ -15146,6 +15146,15 @@ name = "similar"
 version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
+
+[[package]]
+name = "similar"
+version = "3.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2f8bec09ae8fae0f4f265a4559a9334be3929d8504e9b536df0a41302bd1733"
+dependencies = [
+ "bstr",
+]
 
 [[package]]
 name = "simple_asn1"
