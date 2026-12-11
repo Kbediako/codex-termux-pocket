@@ -181,9 +181,10 @@ async fn build_and_install_compaction(
                 match fallback_result {
                     Ok(attempt) => (attempt, fallback_turn_context),
                     Err(fallback_error)
-                        if crate::responses_retry::is_terminal_sampling_outcome(
-                            &fallback_error,
-                        ) =>
+                        if crate::tasks::ends_turn_as_interrupted(&fallback_error)
+                            || crate::responses_retry::is_terminal_sampling_outcome(
+                                &fallback_error,
+                            ) =>
                     {
                         return Err(fallback_error);
                     }
@@ -210,9 +211,10 @@ async fn build_and_install_compaction(
         analytics_details.active_context_tokens_before = Some(usage.input_tokens);
     }
     let (compacted_history, retained_images) = build_v2_compacted_history(
-        prompt_input,
-        prompt_input_metadata,
+        &ActiveInputContext::from_history(&sess.clone_history().await),
+        (prompt_input, prompt_input_metadata),
         compaction_output,
+        sess.services.model_client.quotes_guardian_replies(),
         sess.features().get(),
         if sess.enabled(Feature::CompactionImageBudget) {
             RetainedImageBudget::Enabled

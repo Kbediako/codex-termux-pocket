@@ -524,13 +524,6 @@ pub(super) async fn unpersisted_session_meta(
     thread_id: ThreadId,
 ) -> Option<(PathBuf, SessionMeta)> {
     let (recorder, _, _) = live_writer_parts(store, thread_id).await.ok()?;
-    // Materialized reads should not queue behind unrelated transcript writes.
-    if codex_rollout::existing_rollout_path(recorder.rollout_path())
-        .await
-        .is_some()
-    {
-        return None;
-    }
     // A writer may finish shutdown after lookup; durable reads remain the fallback.
     let meta = recorder.unpersisted_session_meta().await.ok()??;
     Some((recorder.rollout_path().to_path_buf(), meta))
@@ -566,7 +559,9 @@ async fn write_and_project(
         RolloutWriteOp::Persist => recorder.persist().await.map_err(thread_store_io_error)?,
         RolloutWriteOp::Flush => recorder.flush().await.map_err(thread_store_io_error)?,
     }
-    if matches!(history_mode, ThreadHistoryMode::Paginated) {
+    if matches!(history_mode, ThreadHistoryMode::Paginated)
+        && !store.config.sqlite.prefers_rollback_journal().await
+    {
         // SQLite is a rebuildable view and must never get ahead of canonical history.
         let rollout_path = recorder.rollout_path();
         // Only the plain file's length is a decoded JSONL byte offset.

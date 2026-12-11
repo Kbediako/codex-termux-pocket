@@ -28,8 +28,47 @@ pub(super) struct Requests {
 
 pub(super) enum Response {
     Value(Value),
+    Admission {
+        value: Value,
+        running_turn: Option<String>,
+    },
     Attach(Box<protocol::ThreadResumeResponse>),
     Archived(String),
+    NameSaved(protocol::ThreadSetNameParams),
+}
+
+pub(crate) async fn list_turns(
+    client: &cloud::Client,
+    params: protocol::ThreadTurnsListParams,
+) -> Result<Value> {
+    if params.items_view != Some(protocol::TurnItemsView::NotLoaded) {
+        bail!("Read cloud turn items separately with thread/items/list.");
+    }
+    let page = client
+        .list_turns(&cloud::ListTurnsRequest {
+            thread_id: params.thread_id,
+            page: cloud::HistoryQuery {
+                cursor: params.cursor,
+                limit: params.limit,
+                order: history_order(
+                    params
+                        .sort_direction
+                        .unwrap_or(protocol::SortDirection::Desc),
+                ),
+                ..Default::default()
+            },
+        })
+        .await?;
+    Ok(serde_json::to_value(protocol::ThreadTurnsListResponse {
+        data: page
+            .data
+            .into_iter()
+            .map(|entry| events::turn(entry.summary).map(Into::into))
+            .collect::<Result<_>>()?,
+        items_revision: None,
+        next_cursor: page.next_cursor,
+        backwards_cursor: page.backwards_cursor,
+    })?)
 }
 
 impl Requests {
@@ -58,6 +97,7 @@ impl Requests {
         &self,
         params: &protocol::ThreadReadParams,
         status: Option<&cloud::ThreadStatus>,
+        parked: Option<&protocol::Thread>,
     ) -> Result<Value> {
         if params.include_turns {
             bail!("Use paginated history for cloud conversations.");
@@ -65,9 +105,11 @@ impl Requests {
         let loaded = self
             .loaded
             .as_deref()
-            .filter(|loaded| loaded.thread.id == params.thread_id)
+            .map(|settings| &settings.thread)
+            .filter(|thread| thread.id == params.thread_id)
+            .or(parked)
             .ok_or_else(|| eyre!("Open this cloud conversation before reading its transcript."))?;
-        let mut thread = serde_json::to_value(&loaded.thread)?;
+        let mut thread = serde_json::to_value(loaded)?;
         if let Some(status) = status {
             thread["status"] = serde_json::to_value(status)?;
         }
@@ -98,8 +140,7 @@ impl Requests {
                 self.client
                     .set_thread_name(&params.thread_id, &params.name)
                     .await?;
-                self.thread_name_saved(params, output);
-                serde_json::to_value(protocol::ThreadSetNameResponse {})?
+                return Ok(Response::NameSaved(params));
             }
             Request::ThreadArchive { params, .. } => {
                 self.client.archive_thread(&params.thread_id).await?;
@@ -122,6 +163,7 @@ impl Requests {
             Request::ThreadStart { mut params, .. } => {
                 let model = params.model.take();
                 let provider = params.model_provider.take();
+                let service_name = params.service_name.take_if(|name| name == "codex_cloud");
                 if params.ephemeral == Some(false) {
                     params.ephemeral = None;
                 }
@@ -132,7 +174,7 @@ impl Requests {
                 }
                 let settings = self
                     .client
-                    .prewarm_thread(model, provider, environment)
+                    .prewarm_thread_with_service_name(model, provider, environment, service_name)
                     .await?;
                 return attach_response(settings);
             }
@@ -147,39 +189,18 @@ impl Requests {
                         "Cloud conversations resume by ID with saved settings. Set excludeTurns to true and load history separately."
                     );
                 }
-                let settings = self.client.activate(&params.thread_id).await?;
+                let settings = match self.client.activate(&params.thread_id).await {
+                    // FAILED_PRECONDITION alone does not identify an archived conversation.
+                    Err(error @ cloud::MutationError::OutcomeUnknown(cloud::Error::Rpc(
+                        cloud::RpcStatus { code: 9, .. },
+                    ))) => return Err(eyre!(error).wrap_err(
+                        "Cloud may have resumed this conversation. Check its status before retrying.",
+                    )),
+                    result => result?,
+                };
                 return attach_response(settings);
             }
-            Request::ThreadTurnsList { params, .. } => {
-                if params.items_view != Some(protocol::TurnItemsView::NotLoaded) {
-                    bail!("Read cloud turn items separately with thread/items/list.");
-                }
-                let page = self
-                    .client
-                    .list_turns(&cloud::ListTurnsRequest {
-                        thread_id: params.thread_id,
-                        page: cloud::HistoryQuery {
-                            cursor: params.cursor,
-                            limit: params.limit,
-                            order: history_order(
-                                params
-                                    .sort_direction
-                                    .unwrap_or(protocol::SortDirection::Desc),
-                            ),
-                            ..Default::default()
-                        },
-                    })
-                    .await?;
-                serde_json::to_value(protocol::ThreadTurnsListResponse {
-                    data: page
-                        .data
-                        .into_iter()
-                        .map(|entry| events::turn(entry.summary))
-                        .collect::<Result<_>>()?,
-                    next_cursor: page.next_cursor,
-                    backwards_cursor: page.backwards_cursor,
-                })?
-            }
+            Request::ThreadTurnsList { params, .. } => list_turns(&self.client, params).await?,
             Request::ThreadItemsList { params, .. } => {
                 let cursor = match params.cursor {
                     Some(protocol::ThreadItemsListCursor::Opaque(cursor)) => Some(cursor),
@@ -248,12 +269,25 @@ impl Requests {
                     }
                     result => result?,
                 };
-                if matches!(mode, cloud::SubmissionMode::Steer) {
+                let running_turn = match &admission.outcome {
+                    cloud::AdmissionOutcome::Started(turn)
+                    | cloud::AdmissionOutcome::Steered(turn)
+                        if turn.status == cloud::TurnStatus::InProgress =>
+                    {
+                        Some(turn.id.clone())
+                    }
+                    _ => None,
+                };
+                let value = if matches!(mode, cloud::SubmissionMode::Steer) {
                     serde_json::to_value(admitted_message(admission.outcome)?)?
                 } else {
                     let turn = admitted_turn(admission.outcome)?;
                     serde_json::to_value(protocol::TurnStartResponse { turn })?
-                }
+                };
+                return Ok(Response::Admission {
+                    value,
+                    running_turn,
+                });
             }
             Request::TurnInterrupt { params, .. } => {
                 self.client
@@ -279,7 +313,7 @@ fn attach_response(mut settings: cloud::ThreadActivation) -> Result<Response> {
 }
 
 // Cloud serves history in pages even when an older thread used the legacy rollout format.
-fn use_paginated_history(thread: &mut cloud::ThreadSnapshot) {
+pub(crate) fn use_paginated_history(thread: &mut cloud::ThreadSnapshot) {
     thread.history_mode = cloud::ThreadHistoryMode::Paginated;
 }
 

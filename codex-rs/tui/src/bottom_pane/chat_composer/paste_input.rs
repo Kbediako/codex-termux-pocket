@@ -15,7 +15,7 @@ use crate::clipboard_paste::normalize_pasted_path;
 use crate::clipboard_paste::pasted_image_format;
 
 impl ChatComposer {
-    fn copy_pasted_image_path(pasted: &str) -> std::io::Result<Option<PathBuf>> {
+    fn copy_pasted_image_path(&self, pasted: &str) -> std::io::Result<Option<PathBuf>> {
         use std::io::Seek;
         #[cfg(unix)]
         use std::os::unix::fs::OpenOptionsExt;
@@ -40,6 +40,21 @@ impl ChatComposer {
         if !metadata.is_file() {
             return Ok(None);
         }
+        // Dots accept HEIF files without a local decoder. The upload validates their bytes.
+        if self.dot_images
+            && path_buf.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("heic") || ext.eq_ignore_ascii_case("heif")
+            })
+        {
+            if metadata.len() > crate::dot::transport::MAX_IMAGE_BYTES {
+                return Err(std::io::Error::other("image exceeds 20 MiB"));
+            }
+            return self
+                .app_event_tx
+                .pasted_images
+                .copy(file, &path_buf)
+                .map(Some);
+        }
         let Ok(image_format) = image::ImageFormat::from_path(&path_buf) else {
             return Ok(None);
         };
@@ -52,15 +67,14 @@ impl ChatComposer {
                 tracing::debug!("image dimensions={}x{}", width, height);
                 let format = pasted_image_format(&path_buf);
                 tracing::debug!("attached image format={}", format.label());
-                let suffix = path_buf
-                    .extension()
-                    .map(|extension| format!(".{}", extension.to_string_lossy()))
-                    .unwrap_or_default();
                 if metadata.len() > crate::clipboard_paste::MAX_PASTED_IMAGE_BYTES {
                     return Err(std::io::Error::other("image exceeds the 1 GiB input limit"));
                 }
                 file.rewind()?;
-                crate::clipboard_paste::persist_pasted_image(file, &suffix).map(Some)
+                self.app_event_tx
+                    .pasted_images
+                    .copy(file, &path_buf)
+                    .map(Some)
             }
             Err(err) => {
                 tracing::trace!("ERR: {err}");
@@ -116,6 +130,9 @@ impl ChatComposer {
         }
         let mut textarea = TextArea::new();
         textarea.set_text_with_elements(&snapshot.text, &snapshot.text_elements);
+        textarea.literal_slash = snapshot
+            .command_prefix
+            .and_then(|prefix| prefix.literal_slash);
         match pending {
             FlushResult::Typed(ch) if self.draft.textarea.is_vim_replace_mode() => {
                 textarea.set_cursor(snapshot.cursor);
@@ -141,6 +158,9 @@ impl ChatComposer {
             FlushResult::Paste(pasted) => textarea.insert_str_at(snapshot.cursor, &pasted),
             FlushResult::None => {}
         }
+        if let Some(prefix) = &mut snapshot.command_prefix {
+            prefix.literal_slash = textarea.literal_slash;
+        }
         snapshot.text = textarea.text().to_owned();
         snapshot.text_elements = textarea.text_elements();
         snapshot
@@ -149,9 +169,10 @@ impl ChatComposer {
     /// Classify an explicit paste before integrating text shared with the buffered key path.
     pub fn handle_paste(&mut self, pasted: String) -> bool {
         self.flush_pending_paste_burst();
-        if !self.draft.textarea.is_vim_enabled() {
-            self.finish_edit();
+        if self.draft.textarea.keymap_context() == crate::keymap::KeymapContext::VimNormal {
+            self.cancel_vim_count();
         }
+        self.finish_edit();
         self.note_sparkle_paste(&pasted);
         self.apply_paste(pasted)
     }
@@ -170,21 +191,11 @@ impl ChatComposer {
     }
 
     pub(in crate::bottom_pane) fn has_paste_window(&self, now: Instant) -> bool {
+        // Short IME prefixes are inserted directly. Require multiple rapid characters
+        // before intercepting submit so Enter after a lone IME commit still submits.
+        let burst = &self.draft.paste_burst;
         !self.draft.disable_paste_burst
-            && self
-                .draft
-                .paste_burst
-                .newline_should_insert_instead_of_submit(now)
-    }
-
-    /// Display flushed text without losing the window for its trailing paste keys.
-    pub(in crate::bottom_pane) fn flush_handoff_paste(&mut self, now: Instant) -> bool {
-        let deadline = self.paste_handoff_deadline();
-        let flushed = self.handle_paste_burst_flush(now);
-        if flushed && let Some(deadline) = deadline.filter(|deadline| *deadline >= now) {
-            self.draft.paste_burst.preserve_window_until(deadline);
-        }
-        flushed
+            && (burst.in_burst_window(now) || burst.recent_plain_char_count(now) >= 2)
     }
 
     /// Enable or disable paste-burst handling.
@@ -214,10 +225,39 @@ impl ChatComposer {
         }
     }
 
+    /// Hold special prefixes until classification, since typing them can replace the prompt
+    /// or a skill separator. A single ordinary character can already be shown on this draw.
+    pub(in crate::bottom_pane) fn prepare_typing_preview(&mut self, now: Instant) -> bool {
+        if self.draft.preview_started.is_some() {
+            return false;
+        }
+        let Some(ch) = self.draft.paste_burst.pending_char() else {
+            return false;
+        };
+        let textarea = &self.draft.textarea;
+        if (!ch.is_ascii_graphic() && ch != ' ')
+            || self.draft.skill_completion_space_for_char(ch).is_some()
+            || (ch == '!' && self.config.shell_commands_enabled && textarea.cursor() == 0)
+            || !textarea.can_preview_insertion()
+        {
+            return false;
+        }
+        self.draft.preview_started = Some(now);
+        true
+    }
+
+    pub(in crate::bottom_pane) fn finish_typing_preview(&mut self, now: Instant) {
+        if let Some(started) = self.draft.preview_started {
+            self.draft
+                .paste_burst
+                .exclude_preview_time(now.duration_since(started));
+        }
+    }
+
     /// Applies any due `PasteBurst` flush at time `now`.
     ///
     /// Converts [`PasteBurst::flush_if_due`] results into concrete textarea mutations.
-    /// Buffered keys have already been classified; paste results use [`Self::apply_paste`].
+    /// Buffered keys have already been classified. Keep their Enter suppression deadline.
     ///
     /// Callers:
     ///
@@ -225,9 +265,14 @@ impl ChatComposer {
     /// - Input handling via [`ChatComposer::handle_input_basic`], so a due burst does not lag.
     /// - Submission, before deciding whether Enter belongs to an active paste burst.
     pub(super) fn handle_paste_burst_flush(&mut self, now: Instant) -> bool {
-        match self.draft.paste_burst.flush_if_due(now) {
+        let result = self.draft.paste_burst.flush_if_due(now);
+        if self.draft.paste_burst.pending_char().is_none() {
+            self.draft.preview_started = None;
+        }
+        match result {
             FlushResult::Paste(pasted) => {
-                self.apply_paste(pasted);
+                // A trailing Enter may still belong to this unmarked paste.
+                self.apply_paste_with_shell_prefix(pasted, ShellPrefixHandling::Interpret);
                 if !self.draft.textarea.is_vim_enabled() {
                     self.finish_edit();
                 }
@@ -249,6 +294,12 @@ impl ChatComposer {
         }
     }
 
+    /// An explicit paste or a forced flush ends the previous burst.
+    pub(super) fn apply_paste(&mut self, pasted: String) -> bool {
+        self.draft.paste_burst.clear_after_explicit_paste();
+        self.apply_paste_with_shell_prefix(pasted, ShellPrefixHandling::Interpret)
+    }
+
     /// Integrate pasted text into the composer.
     ///
     /// Both input paths integrate their text here:
@@ -266,12 +317,6 @@ impl ChatComposer {
     /// - Otherwise, if the paste looks like an image path, attaches the image and inserts a
     ///   trailing space so the user can keep typing naturally.
     /// - Otherwise, inserts the pasted text directly into the textarea.
-    ///
-    /// Composer edits clear paste-burst Enter suppression and sync popups.
-    pub(super) fn apply_paste(&mut self, pasted: String) -> bool {
-        self.apply_paste_with_shell_prefix(pasted, ShellPrefixHandling::Interpret)
-    }
-
     pub(super) fn apply_paste_with_shell_prefix(
         &mut self,
         pasted: String,
@@ -297,12 +342,10 @@ impl ChatComposer {
         let is_blockquote = self.config.blockquote_paste_enabled
             && !self.is_bang_shell_command()
             && current_line.starts_with("> ")
-            && pasted.contains('\n');
+            && pasted.contains('\n')
+            && pasted.contains(|ch: char| !matches!(ch, '\n' | '\t'));
         let pasted = if is_blockquote {
-            let pasted = pasted
-                .strip_suffix('\n')
-                .filter(|pasted| !pasted.is_empty())
-                .unwrap_or(pasted.as_ref());
+            let pasted = pasted.strip_suffix('\n').unwrap_or(pasted.as_ref());
             std::borrow::Cow::Owned(pasted.replace('\n', "\n> "))
         } else {
             pasted
@@ -311,7 +354,7 @@ impl ChatComposer {
         let image = if (2..=LARGE_PASTE_CHAR_THRESHOLD).contains(&char_count)
             && self.image_paste_enabled()
         {
-            match Self::copy_pasted_image_path(&pasted) {
+            match self.copy_pasted_image_path(&pasted) {
                 Ok(image) => image,
                 Err(error) => {
                     self.draft.paste_burst.clear_after_explicit_paste();
@@ -347,7 +390,6 @@ impl ChatComposer {
             let textarea = &mut self.draft.textarea;
             textarea.insert_str_at(textarea.cursor(), "\n\n");
         }
-        self.draft.paste_burst.clear_after_explicit_paste();
         self.reconcile_deleted_elements(elements_before);
         self.sync_popups();
         if started_edit {
@@ -377,12 +419,19 @@ impl ChatComposer {
             return true;
         }
 
-        // Short non-ASCII prefixes are inserted directly, without a held first character.
-        if self
-            .draft
-            .paste_burst
-            .direct_insert_newline_should_insert(now)
-        {
+        // A trailing pasted newline starts a new buffer so indentation stays with it.
+        // Tab on its own resumes its shortcut after a flush unless a handoff owns the draft.
+        let continues_paste =
+            if self.popups.restricted_input_mode == Some(RestrictedInputMode::DraftHandoff) {
+                self.draft
+                    .paste_burst
+                    .direct_insert_newline_should_insert(now)
+            } else if separator == '\n' {
+                self.has_paste_window(now)
+            } else {
+                self.draft.paste_burst.recent_plain_char_count(now) > 0
+            };
+        if continues_paste {
             self.draft
                 .paste_burst
                 .begin_with_retro_grabbed(String::new(), now);

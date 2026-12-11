@@ -525,7 +525,9 @@ pub(crate) fn map_requirements_to_api(
         .or_else(|| requirements.network.clone());
 
     Some(ConfigRequirements {
+        allow_local: requirements.local_allowed(),
         model_provider: requirements.model_provider,
+        allowed_model_providers: requirements.allowed_model_providers,
         model_providers: requirements.model_providers.map(|providers| {
             providers
                 .into_iter()
@@ -867,6 +869,7 @@ fn map_hook_handler_to_api(handler: CoreHookHandlerConfig) -> ConfiguredHookHand
             r#async,
             status_message,
             on_failure,
+            include_workspace_roots,
             additional_context_limit,
         } => ConfiguredHookHandler::Command {
             command,
@@ -875,6 +878,7 @@ fn map_hook_handler_to_api(handler: CoreHookHandlerConfig) -> ConfiguredHookHand
             r#async,
             status_message,
             on_failure: on_failure.map(map_hook_failure_policy_to_api),
+            include_workspace_roots,
             additional_context_limit,
         },
         CoreHookHandlerConfig::McpTool {
@@ -884,6 +888,8 @@ fn map_hook_handler_to_api(handler: CoreHookHandlerConfig) -> ConfiguredHookHand
             timeout_sec,
             status_message,
             on_failure,
+            include_workspace_roots,
+            additional_context_limit,
         } => ConfiguredHookHandler::McpTool {
             server,
             tool,
@@ -891,6 +897,8 @@ fn map_hook_handler_to_api(handler: CoreHookHandlerConfig) -> ConfiguredHookHand
             timeout_sec,
             status_message,
             on_failure: on_failure.map(map_hook_failure_policy_to_api),
+            include_workspace_roots,
+            additional_context_limit,
         },
         CoreHookHandlerConfig::Prompt {} => ConfiguredHookHandler::Prompt {},
         CoreHookHandlerConfig::Agent {} => ConfiguredHookHandler::Agent {},

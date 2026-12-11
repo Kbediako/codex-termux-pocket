@@ -2,8 +2,13 @@
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::task::Context;
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -14,7 +19,11 @@ use codex_protocol::openai_models::ModelsResponse;
 use futures::SinkExt;
 use futures::StreamExt;
 use serde_json::Value;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncWrite;
+use tokio::io::ReadBuf;
 use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
@@ -34,6 +43,7 @@ use wiremock::Respond;
 use wiremock::ResponseTemplate;
 use wiremock::http::HeaderName;
 use wiremock::http::HeaderValue;
+use wiremock::matchers::any;
 use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path_regex;
@@ -41,12 +51,21 @@ use wiremock::matchers::path_regex;
 #[derive(Debug, Clone)]
 pub struct ResponseMock {
     requests: Arc<Mutex<Vec<ResponsesRequest>>>,
+    request_log_updated: Arc<Notify>,
 }
 
 impl ResponseMock {
-    fn new() -> Self {
-        Self {
-            requests: Arc::new(Mutex::new(Vec::new())),
+    /// Wait for the matching request at zero-based `index`, even if it already arrived.
+    pub async fn wait_for_request(&self, index: usize) -> ResponsesRequest {
+        loop {
+            let notified = self.request_log_updated.notified();
+            let request = self.requests.lock().unwrap().get(index).cloned();
+            if let Some(request) = request {
+                // A panic in wiremock's connection task won't fail the waiting test.
+                validate_request_body_invariants(&request.0);
+                return request;
+            }
+            notified.await;
         }
     }
 
@@ -781,20 +800,6 @@ impl Match for ModelsMock {
     }
 }
 
-impl Match for ResponseMock {
-    fn matches(&self, request: &wiremock::Request) -> bool {
-        self.requests
-            .lock()
-            .unwrap()
-            .push(ResponsesRequest(request.clone()));
-
-        // Enforce invariant checks on every request body captured by the mock.
-        // Panic on orphan tool outputs or calls to catch regressions early.
-        validate_request_body_invariants(request);
-        true
-    }
-}
-
 /// Build an SSE stream body from a list of JSON events.
 pub fn sse(events: Vec<Value>) -> String {
     use std::fmt::Write as _;
@@ -1135,12 +1140,7 @@ pub fn sse_response(body: String) -> ResponseTemplate {
 }
 
 pub async fn mount_response_once(server: &MockServer, response: ResponseTemplate) -> ResponseMock {
-    let (mock, response_mock) = base_mock();
-    mock.respond_with(response)
-        .up_to_n_times(1)
-        .mount(server)
-        .await;
-    response_mock
+    mount_response_once_match(server, any(), response).await
 }
 
 pub async fn mount_response_once_match<M>(
@@ -1149,11 +1149,10 @@ pub async fn mount_response_once_match<M>(
     response: ResponseTemplate,
 ) -> ResponseMock
 where
-    M: wiremock::Match + Send + Sync + 'static,
+    M: Match + 'static,
 {
-    let (mock, response_mock) = base_mock();
-    mock.and(matcher)
-        .respond_with(response)
+    let (mock, response_mock) = base_mock(matcher);
+    mock.respond_with(response)
         .up_to_n_times(1)
         .mount(server)
         .await;
@@ -1165,7 +1164,7 @@ pub async fn mount_response_handler(
     server: &MockServer,
     respond: impl Fn(ResponsesRequest) -> ResponseTemplate + Send + Sync + 'static,
 ) -> ResponseMock {
-    let (mock, requests) = base_mock();
+    let (mock, requests) = base_mock(any());
     mock.respond_with(move |request: &wiremock::Request| {
         respond(ResponsesRequest(request.clone()))
     })
@@ -1174,11 +1173,29 @@ pub async fn mount_response_handler(
     requests
 }
 
-fn base_mock() -> (MockBuilder, ResponseMock) {
-    let response_mock = ResponseMock::new();
+fn base_mock(matcher: impl Match + 'static) -> (MockBuilder, ResponseMock) {
+    let response_mock = ResponseMock {
+        requests: Arc::default(),
+        request_log_updated: Arc::default(),
+    };
+    let recorder = response_mock.clone();
     let mock = Mock::given(method("POST"))
         .and(path_regex(".*/responses$"))
-        .and(response_mock.clone());
+        .and(move |request: &wiremock::Request| {
+            let matched = matcher.matches(request);
+            // Keep matches visible even if validation panics in wiremock's connection task.
+            if matched {
+                recorder
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .push(ResponsesRequest(request.clone()));
+                recorder.request_log_updated.notify_waiters();
+            }
+            // A fallback mock may still serve a rejected request.
+            validate_request_body_invariants(request);
+            matched
+        });
     (mock, response_mock)
 }
 
@@ -1192,24 +1209,13 @@ fn models_mock() -> (MockBuilder, ModelsMock) {
 
 pub async fn mount_sse_once_match<M>(server: &MockServer, matcher: M, body: String) -> ResponseMock
 where
-    M: wiremock::Match + Send + Sync + 'static,
+    M: Match + 'static,
 {
-    let (mock, response_mock) = base_mock();
-    mock.and(matcher)
-        .respond_with(sse_response(body))
-        .up_to_n_times(1)
-        .mount(server)
-        .await;
-    response_mock
+    mount_response_once_match(server, matcher, sse_response(body)).await
 }
 
 pub async fn mount_sse_once(server: &MockServer, body: String) -> ResponseMock {
-    let (mock, response_mock) = base_mock();
-    mock.respond_with(sse_response(body))
-        .up_to_n_times(1)
-        .mount(server)
-        .await;
-    response_mock
+    mount_response_once(server, sse_response(body)).await
 }
 
 pub async fn mount_models_once(server: &MockServer, body: ModelsResponse) -> ModelsMock {
@@ -1308,6 +1314,62 @@ pub async fn start_websocket_server(connections: Vec<Vec<Vec<Value>>>) -> WebSoc
 pub async fn start_websocket_server_with_headers(
     connections: Vec<WebSocketConnectionConfig>,
 ) -> WebSocketTestServer {
+    start_websocket_server_with_handshake_gate(connections, /*handshake_gate*/ None).await
+}
+
+// Gate only the handshake response, once tungstenite has validated the upgrade.
+struct GatedHandshakeStream {
+    stream: TcpStream,
+    upgrade: Arc<std::sync::atomic::AtomicBool>,
+    release: Option<Arc<Mutex<Option<oneshot::Receiver<()>>>>>,
+}
+
+impl AsyncRead for GatedHandshakeStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for GatedHandshakeStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.upgrade.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(release) = &self.release
+        {
+            let mut release = release.lock().unwrap();
+            if let Some(receiver) = release.as_mut() {
+                if Pin::new(receiver).poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                *release = None;
+            }
+            drop(release);
+            self.release = None;
+        }
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// Hold the selected scripted connection's handshake until the test releases it.
+pub async fn start_websocket_server_with_handshake_gate(
+    connections: Vec<WebSocketConnectionConfig>,
+    handshake_gate: Option<(usize, oneshot::Receiver<()>)>,
+) -> WebSocketTestServer {
     let start = std::time::Instant::now();
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -1327,6 +1389,8 @@ pub async fn start_websocket_server_with_headers(
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
 
     let task = tokio::spawn(async move {
+        let handshake_gate =
+            handshake_gate.map(|(index, release)| (index, Arc::new(Mutex::new(Some(release)))));
         let mut handlers = tokio::task::JoinSet::new();
         loop {
             let accept_res = tokio::select! {
@@ -1348,6 +1412,15 @@ pub async fn start_websocket_server_with_headers(
                 continue;
             };
 
+            let release = handshake_gate.as_ref().and_then(|(index, release)| {
+                (*index == requests.lock().unwrap().len()).then(|| Arc::clone(release))
+            });
+            let upgrade = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stream = GatedHandshakeStream {
+                stream,
+                upgrade: Arc::clone(&upgrade),
+                release,
+            };
             if let Some(delay) = connection.accept_delay {
                 tokio::time::sleep(delay).await;
             }
@@ -1355,6 +1428,7 @@ pub async fn start_websocket_server_with_headers(
             let response_headers = connection.response_headers.clone();
             let handshake_log = Arc::clone(&handshakes);
             let callback = move |req: &Request, mut response: Response| {
+                upgrade.store(true, std::sync::atomic::Ordering::Relaxed);
                 let headers = req
                     .headers()
                     .iter()
@@ -1383,15 +1457,14 @@ pub async fn start_websocket_server_with_headers(
                 Ok(response)
             };
 
-            let mut ws_stream = match accept_hdr_async_with_config(
-                stream,
-                callback,
-                Some(websocket_accept_config()),
-            )
-            .await
-            {
-                Ok(ws) => ws,
-                Err(_) => continue,
+            let handshake =
+                accept_hdr_async_with_config(stream, callback, Some(websocket_accept_config()));
+            let mut ws_stream = tokio::select! {
+                _ = &mut shutdown_rx => return,
+                result = handshake => match result {
+                    Ok(ws) => ws,
+                    Err(_) => continue,
+                },
             };
             connections.lock().unwrap().pop_front();
 
@@ -1596,7 +1669,7 @@ pub async fn mount_sse_sequence(server: &MockServer, bodies: Vec<String>) -> Res
         responses: bodies,
     };
 
-    let (mock, response_mock) = base_mock();
+    let (mock, response_mock) = base_mock(any());
     mock.respond_with(responder)
         .up_to_n_times(num_calls as u64)
         .expect(num_calls as u64)
@@ -1636,7 +1709,7 @@ pub async fn mount_response_sequence(
         responses,
     };
 
-    let (mock, response_mock) = base_mock();
+    let (mock, response_mock) = base_mock(any());
     mock.respond_with(responder)
         .up_to_n_times(num_calls as u64)
         .expect(num_calls as u64)

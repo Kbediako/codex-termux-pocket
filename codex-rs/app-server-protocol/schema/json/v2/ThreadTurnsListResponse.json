@@ -121,6 +121,15 @@
         },
         "moderated": {
           "type": "boolean"
+        },
+        "promptWellbeingResults": {
+          "items": {
+            "$ref": "#/definitions/PromptWellbeingResult"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "required": [
@@ -901,10 +910,10 @@
       ]
     },
     "ImageGenerationInputImage": {
-      "description": "A local image file successfully read for this exact image-generation request.",
+      "description": "An image file read for this request, with the path as it appears on the source computer.",
       "properties": {
         "path": {
-          "$ref": "#/definitions/AbsolutePathBuf"
+          "$ref": "#/definitions/LegacyAppPathString"
         },
         "sha256": {
           "description": "Lowercase SHA-256 of the file bytes read before image normalization.",
@@ -1206,6 +1215,33 @@
           "type": "object"
         }
       ]
+    },
+    "PromptWellbeingResult": {
+      "description": "Wellbeing results for a single scored input item.",
+      "properties": {
+        "inputItemId": {
+          "type": "string"
+        },
+        "labels": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "scores": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "inputItemId",
+        "labels",
+        "scores"
+      ],
+      "type": "object"
     },
     "ReasoningEffort": {
       "description": "A non-empty reasoning effort value advertised by the model.",
@@ -2057,8 +2093,13 @@
             "id": {
               "type": "string"
             },
+            "imageMetadata": {
+              "additionalProperties": true,
+              "description": "Per-image metadata selected by the backend for the receiving surface.",
+              "type": "object"
+            },
             "inputImages": {
-              "description": "Observed local inputs for a completed generation, absent on older items.",
+              "description": "Observed file inputs for a completed generation, absent on older items.",
               "items": {
                 "$ref": "#/definitions/ImageGenerationInputImage"
               },
@@ -2197,15 +2238,705 @@
       },
       "type": "object"
     },
-    "TrustedContacts": {
+    "ThreadMetadataEntry": {
+      "properties": {
+        "firstSeenOrdinal": {
+          "description": "Rollout ordinal of the originating item or completion event.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "record": {
+          "$ref": "#/definitions/ThreadTurnMetadataRecord"
+        },
+        "sourceItemId": {
+          "description": "Original history item for disclosure. Null for facts captured at turn completion.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "firstSeenOrdinal",
+        "record",
+        "turnId"
+      ],
+      "type": "object"
+    },
+    "ThreadTurnAgentActivity": {
+      "oneOf": [
+        {
+          "properties": {
+            "agentPath": {
+              "type": "string"
+            },
+            "agentThreadId": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/definitions/SubAgentActivityKind"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "lifecycle"
+              ],
+              "title": "LifecycleThreadTurnAgentActivityType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agentPath",
+            "agentThreadId",
+            "kind",
+            "type"
+          ],
+          "title": "LifecycleThreadTurnAgentActivity",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "assignmentPreview": {
+              "description": "Bounded title input for each recipient. Null preserves the prior assignment unless deferred.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "assignmentPreviewDeferred": {
+              "description": "The assignment changed. Read the source item to display its title.",
+              "type": "boolean"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "senderThreadId": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/definitions/CollabAgentToolCallStatus"
+            },
+            "tool": {
+              "$ref": "#/definitions/CollabAgentTool"
+            },
+            "type": {
+              "enum": [
+                "collaboration"
+              ],
+              "title": "CollaborationThreadTurnAgentActivityType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "senderThreadId",
+            "status",
+            "tool",
+            "type"
+          ],
+          "title": "CollaborationThreadTurnAgentActivity",
+          "type": "object"
+        },
+        {
+          "description": "A recipient or reported state of the same collaboration item.",
+          "properties": {
+            "receiverIndex": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/CollabAgentStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "threadId": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "participant"
+              ],
+              "title": "ParticipantThreadTurnAgentActivityType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "threadId",
+            "type"
+          ],
+          "title": "ParticipantThreadTurnAgentActivity",
+          "type": "object"
+        }
+      ]
+    },
+    "ThreadTurnMetadataExternalResource": {
+      "properties": {
+        "activities": {
+          "items": {
+            "$ref": "#/definitions/ThreadTurnMetadataResourceActivity"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Scoped to the call's provider.",
+          "type": "string"
+        },
+        "mimeType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "activities",
+        "id",
+        "url"
+      ],
+      "type": "object"
+    },
+    "ThreadTurnMetadataFileEdit": {
+      "description": "One file in an original patch. Only the final occurrence carries net counts. Both counts are null for earlier occurrences and fully reverted edits.",
+      "properties": {
+        "added": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "$ref": "#/definitions/LegacyAppPathString"
+        },
+        "removed": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "renamedTo": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/LegacyAppPathString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "ThreadTurnMetadataPage": {
+      "description": "A page of facts. Multiple entries can refer to the same original item.",
+      "properties": {
+        "data": {
+          "items": {
+            "$ref": "#/definitions/ThreadMetadataEntry"
+          },
+          "type": "array"
+        },
+        "nextCursor": {
+          "description": "Continue with `thread/metadata/list` in the same scope. Null marks the end.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "data"
+      ],
+      "type": "object"
+    },
+    "ThreadTurnMetadataRecord": {
+      "oneOf": [
+        {
+          "description": "Ordered changes from one patch, with the last preceding command's working directory.",
+          "properties": {
+            "cwd": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/LegacyAppPathString"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "files": {
+              "items": {
+                "$ref": "#/definitions/ThreadTurnMetadataFileEdit"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "fileEdits"
+              ],
+              "title": "FileEditsThreadTurnMetadataRecordType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "files",
+            "type"
+          ],
+          "title": "FileEditsThreadTurnMetadataRecord",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "appContext": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/McpToolCallAppContext"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "hasExplicitResourceActivities": {
+              "description": "Use only declared resources when true, even if the declaration is empty.",
+              "type": "boolean"
+            },
+            "pluginId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "providers": {
+              "description": "Null uses the tool's default attribution. An empty list explicitly suppresses it.",
+              "items": {
+                "$ref": "#/definitions/ThreadTurnProviderCredit"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "requiresFullItem": {
+              "description": "Widgets and errors need the original item for display. Sources remain available.",
+              "type": "boolean"
+            },
+            "resourceUri": {
+              "description": "When absent, use the URI from appContext.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "resources": {
+              "description": "Occurrences in source order, including repeated references to the same resource.",
+              "items": {
+                "$ref": "#/definitions/ThreadTurnMetadataExternalResource"
+              },
+              "type": "array"
+            },
+            "server": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "mcpToolCall"
+              ],
+              "title": "McpToolCallThreadTurnMetadataRecordType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hasExplicitResourceActivities",
+            "resources",
+            "server",
+            "tool",
+            "type"
+          ],
+          "title": "McpToolCallThreadTurnMetadataRecord",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "activity": {
+              "$ref": "#/definitions/ThreadTurnAgentActivity"
+            },
+            "type": {
+              "enum": [
+                "agent"
+              ],
+              "title": "AgentThreadTurnMetadataRecordType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "activity",
+            "type"
+          ],
+          "title": "AgentThreadTurnMetadataRecord",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "command"
+              ],
+              "title": "CommandThreadTurnMetadataRecordType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "CommandThreadTurnMetadataRecord",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "reasoning"
+              ],
+              "title": "ReasoningThreadTurnMetadataRecordType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "ReasoningThreadTurnMetadataRecord",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "commentary"
+              ],
+              "title": "CommentaryThreadTurnMetadataRecordType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "CommentaryThreadTurnMetadataRecord",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "clientId": {
+              "description": "Original message ID supplied by the client, only at content index zero.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "contentIndex": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "input": {
+              "$ref": "#/definitions/UserInput"
+            },
+            "type": {
+              "enum": [
+                "steer"
+              ],
+              "title": "SteerThreadTurnMetadataRecordType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "contentIndex",
+            "input",
+            "type"
+          ],
+          "title": "SteerThreadTurnMetadataRecord",
+          "type": "object"
+        },
+        {
+          "description": "Read the original steering input at this index for preview bytes.",
+          "properties": {
+            "clientId": {
+              "description": "Original message ID supplied by the client, only at content index zero.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "contentIndex": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "steerInlineImage"
+              ],
+              "title": "SteerInlineImageThreadTurnMetadataRecordType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "contentIndex",
+            "type"
+          ],
+          "title": "SteerInlineImageThreadTurnMetadataRecord",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "path": {
+              "$ref": "#/definitions/LegacyAppPathString"
+            },
+            "type": {
+              "enum": [
+                "attachment"
+              ],
+              "title": "AttachmentThreadTurnMetadataRecordType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "type"
+          ],
+          "title": "AttachmentThreadTurnMetadataRecord",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "failure": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ImageGenerationFailure"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "fileId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "hasPanoramaPrompt": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "savedPath": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/LegacyAppPathString"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "status": {
+              "type": "string"
+            },
+            "transparentBackground": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "generatedImage"
+              ],
+              "title": "GeneratedImageThreadTurnMetadataRecordType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "type"
+          ],
+          "title": "GeneratedImageThreadTurnMetadataRecord",
+          "type": "object"
+        },
+        {
+          "description": "Search occurrences and result links can span multiple entries for the same item.",
+          "properties": {
+            "links": {
+              "items": {
+                "$ref": "#/definitions/ThreadTurnSearchLink"
+              },
+              "type": "array"
+            },
+            "queries": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "query": {
+              "description": "The search action's singular query, carried only on the item's first record.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "webSearch"
+              ],
+              "title": "WebSearchThreadTurnMetadataRecordType",
+              "type": "string"
+            },
+            "viewedUrl": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "links",
+            "queries",
+            "type"
+          ],
+          "title": "WebSearchThreadTurnMetadataRecord",
+          "type": "object"
+        }
+      ]
+    },
+    "ThreadTurnMetadataResourceActivity": {
       "enum": [
-        "check",
-        "skip"
+        "read",
+        "created",
+        "updated"
       ],
       "type": "string"
     },
-    "Turn": {
+    "ThreadTurnProviderCredit": {
       "properties": {
+        "accessMode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "delayMinutes": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "icons": {
+          "items": {
+            "$ref": "#/definitions/ThreadTurnProviderIcon"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title"
+      ],
+      "type": "object"
+    },
+    "ThreadTurnProviderIcon": {
+      "properties": {
+        "src": {
+          "type": "string"
+        },
+        "theme": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "src"
+      ],
+      "type": "object"
+    },
+    "ThreadTurnSearchLink": {
+      "properties": {
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "ThreadTurnsListTurn": {
+      "properties": {
+        "clientTurnId": {
+          "description": "Opaque identifier supplied by the caller when starting this turn, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "completedAt": {
           "description": "Unix timestamp (in seconds) when the turn completed.",
           "format": "int64",
@@ -2278,6 +3009,13 @@
         "status"
       ],
       "type": "object"
+    },
+    "TrustedContacts": {
+      "enum": [
+        "check",
+        "skip"
+      ],
+      "type": "string"
     },
     "TurnError": {
       "properties": {
@@ -2691,9 +3429,17 @@
     },
     "data": {
       "items": {
-        "$ref": "#/definitions/Turn"
+        "$ref": "#/definitions/ThreadTurnsListTurn"
       },
       "type": "array"
+    },
+    "itemsRevision": {
+      "default": null,
+      "description": "Opaque revision of the thread's persisted items. Only available with `itemsView: \"notLoaded\"`.\n\nTo reuse item pages across `thread/resume`, read this revision before fetching the items and again after both the item reads and resume finish. All three revisions, including the one returned by `thread/resume`, must be non-null and equal.\n\nAlways use fresh turn metadata. Only reuse items for the same range and output options.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "nextCursor": {
       "description": "Opaque cursor to pass to the next call to continue after the last turn. if None, there are no more turns to return.",

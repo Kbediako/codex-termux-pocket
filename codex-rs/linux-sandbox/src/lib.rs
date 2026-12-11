@@ -16,6 +16,8 @@ mod exec_util;
 #[cfg(target_os = "linux")]
 mod fd_mount;
 #[cfg(target_os = "linux")]
+mod inner_exe;
+#[cfg(target_os = "linux")]
 mod launcher;
 #[cfg(target_os = "linux")]
 mod linux_run_main;
@@ -41,6 +43,8 @@ mod wslg;
 
 #[cfg(target_os = "linux")]
 pub use bundled_bwrap::find_bundled_bwrap_for_exe;
+#[cfg(target_os = "linux")]
+pub use bundled_bwrap::prepare_bundled_bwrap;
 #[cfg(target_os = "linux")]
 pub use bwrap::expand_unreadable_globs;
 

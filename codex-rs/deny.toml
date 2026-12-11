@@ -70,6 +70,7 @@ feature-depth = 1
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
 ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "Temporary owner-approved exception tracked in #209; curve25519-dalek 4.1.3 uses the affected AVX-512 backend only on nightly x86-64. Termux ships stable Rust on ARM64 and hosted x86-64 validation uses stable Rust. Remove when all consumers use curve25519-dalek >=5.1.0. Reassess before enabling a nightly runtime build." },
     { id = "RUSTSEC-2026-0543", reason = "Temporary owner-approved exception tracked in #198. Chrono is unmaintained, has no patched release and remains in Codex and SQLx. Remove after their Chrono dependencies are gone." },
     # Reviewed 2026-07-02. Keep this list in sync with .cargo/audit.toml.
     # Each exception must identify the dependency path and removal condition.

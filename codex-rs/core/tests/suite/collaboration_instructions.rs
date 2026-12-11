@@ -78,6 +78,7 @@ fn model_with_collaboration_messages(
         plugins: None,
         content_filter_guidance: None,
         persistent_instructions: None,
+        persistent_turn_budget: None,
         tools: None,
         instructions_template: None,
         approvals: None,
@@ -90,8 +91,9 @@ fn model_with_collaboration_messages(
         guardian_v2: None,
     });
     model_messages.collaboration_modes = Some(CollaborationModeMessages {
-        default: default.map(str::to_string),
-        plan: plan.map(str::to_string),
+        initial: None,
+        default: default.map(Into::into),
+        plan: plan.map(Into::into),
     });
     model
 }

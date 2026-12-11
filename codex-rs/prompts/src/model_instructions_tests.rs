@@ -44,6 +44,7 @@ fn test_model(model_messages: Option<ModelMessages>) -> ModelInfo {
         experimental_supported_tools: vec![],
         input_modalities: vec![],
         supports_search_tool: false,
+        deferred_message_user_tools: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -56,6 +57,8 @@ fn test_model(model_messages: Option<ModelMessages>) -> ModelInfo {
         multi_agent_version: None,
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
+        code_mode_all_tools_schema: None,
+        compress_skill_paths: None,
     }
 }
 
@@ -63,7 +66,7 @@ fn test_model(model_messages: Option<ModelMessages>) -> ModelInfo {
 fn renders_literal_templates() {
     let template = "Hello {{ personality }}\n\n# Personality\n\nFixed instructions";
     let model = test_model(Some(ModelMessages {
-        instructions_template: Some(template.to_string()),
+        instructions_template: Some(template.into()),
         ..Default::default()
     }));
     assert_eq!(
@@ -82,7 +85,7 @@ fn missing_and_empty_templates_render_empty_but_retain_presence() {
         (Some(ModelMessages::default()), None),
         (
             Some(ModelMessages {
-                instructions_template: Some(String::new()),
+                instructions_template: Some("".into()),
                 ..Default::default()
             }),
             Some(""),

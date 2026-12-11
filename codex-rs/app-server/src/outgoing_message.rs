@@ -287,6 +287,15 @@ impl ThreadScopedOutgoingMessageSender {
         self.outgoing.send_server_notification(notification).await;
     }
 
+    pub(crate) async fn withdraw_prompt(&self, request_id: &RequestId) {
+        self.outgoing.take_request_callback(request_id).await;
+        // A racing permission reply can have taken the callback without recording
+        // a decision. The analytics reducer closes a review only once.
+        self.outgoing
+            .analytics_events_client
+            .track_server_request_aborted(now_unix_timestamp_ms(), request_id.clone());
+    }
+
     pub(crate) async fn resolve_server_request(&self, request_id: RequestId) {
         self.outgoing.cancel_request(&request_id).await;
         self.send_server_notification(ServerNotification::ServerRequestResolved(
@@ -717,7 +726,7 @@ impl OutgoingMessageSender {
                 if entry.verification_owner.is_none()
                     && let Ok(response) = entry.request.response_from_result(result.clone())
                 {
-                    tracing::info!("<- response: {response:?}");
+                    tracing::info!("<- response for {id:?}");
                     if !matches!(response, ServerResponse::PermissionsRequestApproval { .. }) {
                         self.analytics_events_client
                             .track_server_response(completed_at_ms, response);
@@ -1910,6 +1919,9 @@ mod tests {
         let (dynamic_tool_request_id, _dynamic_tool_waiter) = thread_outgoing
             .send_request(ServerRequestPayload::DynamicToolCall(
                 DynamicToolCallParams {
+                    supported_result_format: Some(
+                        codex_app_server_protocol::DynamicToolResultFormat::StructuredContent,
+                    ),
                     thread_id: thread_id.to_string(),
                     turn_id: "turn-1".to_string(),
                     call_id: "call-0".to_string(),
@@ -1974,6 +1986,9 @@ mod tests {
         let (_dynamic_tool_request_id, dynamic_tool_waiter) = thread_outgoing
             .send_request(ServerRequestPayload::DynamicToolCall(
                 DynamicToolCallParams {
+                    supported_result_format: Some(
+                        codex_app_server_protocol::DynamicToolResultFormat::StructuredContent,
+                    ),
                     thread_id: thread_id.to_string(),
                     turn_id: "turn-1".to_string(),
                     call_id: "call-0".to_string(),

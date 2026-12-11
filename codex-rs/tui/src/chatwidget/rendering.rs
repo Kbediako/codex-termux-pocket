@@ -125,6 +125,7 @@ impl BlockedThreadNotice<'_> {
             ReadOnlyThread::ExternalWriter => {
                 ("🔒  ", "This conversation is open in another app", "    ")
             }
+            ReadOnlyThread::Unarchived => ("", "This thread was unarchived", ""),
             ReadOnlyThread::Archived => ("", "This thread was archived", ""),
         };
         let title: Line<'static> = vec![prefix.into(), title.bold()].into();
@@ -219,7 +220,12 @@ impl BlockedThreadNotice<'_> {
 }
 
 impl ChatWidget {
-    pub(crate) fn prepare_composer_images(&mut self, protocol: Option<crate::pets::ImageProtocol>) {
+    pub(crate) fn prepare_composer_images(
+        &mut self,
+        protocol: Option<crate::pets::ImageProtocol>,
+        cell_size: Option<(u32, u32)>,
+        frames: &crate::tui::FrameRequester,
+    ) {
         self.composer_images = protocol
             .filter(|_| {
                 !self.bottom_pane.composer_local_images().is_empty()
@@ -228,13 +234,34 @@ impl ChatWidget {
             .and_then(|protocol| {
                 crate::transcript_image::composer::ComposerImages::for_terminal(
                     protocol,
+                    cell_size,
                     self.composer_images.take(),
+                    frames,
                 )
             });
     }
 
     pub(crate) fn as_renderable(&self) -> RenderableItem<'_> {
-        let backdrop = self.as_backdrop_renderable();
+        self.as_renderable_with_options(
+            crate::bottom_pane::ComposerRenderOptions::default(),
+            /*backdrop_right_inset*/ 0,
+        )
+    }
+
+    pub(crate) fn as_renderable_with_options<'a>(
+        &'a self,
+        options: crate::bottom_pane::ComposerRenderOptions<'a>,
+        backdrop_right_inset: u16,
+    ) -> RenderableItem<'a> {
+        let mut backdrop = self.as_backdrop_renderable(options);
+        if backdrop_right_inset > 0 {
+            backdrop = backdrop.inset(Insets::tlbr(
+                /*top*/ 0,
+                /*left*/ 0,
+                /*bottom*/ 0,
+                backdrop_right_inset,
+            ));
+        }
         match self.centered_dialog() {
             Some(dialog) => RenderableItem::Owned(Box::new(crate::bottom_pane::DialogOverlay {
                 backdrop,
@@ -248,7 +275,10 @@ impl ChatWidget {
         self.bottom_pane.centered_dialog()
     }
 
-    fn as_backdrop_renderable(&self) -> RenderableItem<'_> {
+    fn as_backdrop_renderable<'a>(
+        &'a self,
+        options: crate::bottom_pane::ComposerRenderOptions<'a>,
+    ) -> RenderableItem<'a> {
         if self
             .bottom_pane
             .selected_index_for_active_view(crate::app::AGENTS_OVERVIEW_VIEW_ID)
@@ -259,13 +289,13 @@ impl ChatWidget {
                     .selected_index_for_present_view(crate::app::AGENTS_OVERVIEW_VIEW_ID)
                     .is_some())
         {
-            return self
-                .bottom_pane_renderable(crate::bottom_pane::ComposerRenderOptions::default());
+            return self.bottom_pane_renderable(options);
         }
 
         let active_cell_right_reserve = self.ambient_pet_wrap_reserved_cols();
         let active_cell_renderable = match &self.transcript.active_cell {
             Some(cell) => RenderableItem::Owned(Box::new(TranscriptAreaRenderable {
+                bidi_layout: self.bidi_layout,
                 child: cell.as_ref(),
                 // The initial header becomes the first history cell, which has no leading separator.
                 top: if cell.as_any().is::<history_cell::SessionHeaderHistoryCell>() {
@@ -291,27 +321,11 @@ impl ChatWidget {
         };
         let mut flex = FlexRenderable::new();
         flex.push(/*flex*/ 1, active_cell_renderable);
-        for cell in self
-            .realtime_conversation
-            .pending_history_cells
-            .iter()
-            .chain(self.realtime_conversation.live_transcript_cells())
-        {
+        for cell in self.live_auxiliary_cells() {
             flex.push(
                 /*flex*/ 1,
                 RenderableItem::Owned(Box::new(TranscriptAreaRenderable {
-                    child: cell.as_ref(),
-                    top: 1,
-                    right: active_cell_right_reserve,
-                    persistent_layout: None,
-                })),
-            );
-        }
-
-        if let Some(cell) = self.pending_rate_limit_reset_hint() {
-            flex.push(
-                /*flex*/ 1,
-                RenderableItem::Owned(Box::new(TranscriptAreaRenderable {
+                    bidi_layout: self.bidi_layout,
                     child: cell,
                     top: 1,
                     right: active_cell_right_reserve,
@@ -321,10 +335,9 @@ impl ChatWidget {
         }
         flex.push(
             /*flex*/ 0,
-            self.bottom_pane_renderable(crate::bottom_pane::ComposerRenderOptions::default())
-                .inset(Insets::tlbr(
-                    /*top*/ 1, /*left*/ 0, /*bottom*/ 0, /*right*/ 0,
-                )),
+            self.bottom_pane_renderable(options).inset(Insets::tlbr(
+                /*top*/ 1, /*left*/ 0, /*bottom*/ 0, /*right*/ 0,
+            )),
         );
         RenderableItem::Owned(Box::new(flex))
     }
@@ -337,6 +350,37 @@ impl ChatWidget {
         &'a self,
         options: crate::bottom_pane::ComposerRenderOptions<'a>,
     ) -> RenderableItem<'a> {
+        if let Some(opening) = &self.opening_dot
+            && self.no_modal_or_popup_active()
+        {
+            let mode = crate::motion::MotionMode::from_animations_enabled(
+                self.local_settings.tui.animations && self.local_settings.tui.effects.progress,
+            );
+            let glyph =
+                crate::motion::loading_glyph(opening.started_at, mode, &self.frame_requester);
+            let name = opening.display_name.as_deref().unwrap_or_default();
+            let name = history_cell::sanitize_user_text(name.into()).replace(['\n', '\t'], " ");
+            let name = name.trim();
+            let name = if name.is_empty() { "your Dot" } else { name };
+            let mut column = FlexRenderable::new();
+            column.push(
+                /*flex*/ 1,
+                RenderableItem::Owned(Box::new(Paragraph::new(Line::from(vec![
+                    format!("  {glyph} Summoning {name}…").into(),
+                    "  Esc to cancel".dim(),
+                ])))),
+            );
+            column.push(/*flex*/ 0, self.composer_pane_renderable(options));
+            return RenderableItem::Owned(Box::new(column));
+        }
+        if let Some(indicator) = &self.dot_typing
+            && self.no_modal_or_popup_active()
+        {
+            let mut column = FlexRenderable::new();
+            column.push(/*flex*/ 0, RenderableItem::Borrowed(indicator));
+            column.push(/*flex*/ 0, self.composer_pane_renderable(options));
+            return RenderableItem::Owned(Box::new(column));
+        }
         self.composer_pane_renderable(options)
     }
 
@@ -366,13 +410,39 @@ impl ChatWidget {
             };
             options.rendered_selection = Some(&self.rendered_selection);
             options.image_previews = self.composer_images.as_ref();
+            if self.turn_lifecycle.agent_turn_running
+                && !self.statusline_disconnected
+                && self.bottom_pane.status_widget().is_none()
+                && self.input_queue.pending_steers.is_empty()
+                && (self.stream_controller.is_some() || self.plan_stream_controller.is_some())
+            {
+                options.stream_interrupt_key = self
+                    .bottom_pane
+                    .keymap()
+                    .primary_hint(KeymapContext::Chat, "interrupt_turn");
+            }
             options.warning_count = self.warning_display_state.count;
             options.textarea_right_reserve = right_reserve;
+            if let Some(pet) = &self.ambient_pet
+                && pet.image_protocol() == Some(crate::pets::ImageProtocol::Sixel)
+                && self.bottom_pane.no_modal_or_popup_active()
+            {
+                options.surface_right_reserve =
+                    right_reserve.saturating_sub(AMBIENT_PET_WRAP_GAP_COLUMNS);
+            }
             options.separate_status_line = options.command_popup_placement
                 != crate::bottom_pane::CommandPopupPlacement::AboveComposer;
+            if options.dot_reply_panel && self.dot_reply.is_some() {
+                options.max_height = options.max_height.map(|rows| rows.saturating_sub(2).max(3));
+            }
             let bottom_pane = self.bottom_pane.backdrop_with_options(options);
             let above_composer = if self.quick_dial_menu && !options.floating_shortcuts {
                 RenderableItem::Owned(Box::new(self.quick_dial_hud()))
+            } else if let Some(target) = &self.dot_reply {
+                RenderableItem::Owned(Box::new(crate::dot::ComposerQuote {
+                    target,
+                    show_cancel: !options.dot_reply_panel,
+                }))
             } else if let Some((cycle, environment)) = self.visible_new_backend_control() {
                 let mut spans = vec!["  ".into(), cycle.unwrap_or("Cloud").into()];
                 let keymap = self.bottom_pane.keymap();
@@ -413,6 +483,21 @@ impl ChatWidget {
         })
     }
 
+    pub(super) fn live_auxiliary_cells(&self) -> impl Iterator<Item = &dyn HistoryCell> {
+        let hints = self
+            .transcript
+            .getting_started
+            .iter()
+            .chain(self.pending_rate_limit_reset_hint())
+            .map(|cell| cell as &dyn HistoryCell);
+        self.realtime_conversation
+            .pending_history_cells
+            .iter()
+            .chain(self.realtime_conversation.live_transcript_cells())
+            .map(AsRef::as_ref)
+            .chain(hints)
+    }
+
     /// Combines the same live cells for compact and detailed transcript rendering.
     pub(super) fn active_cell_hyperlink_lines_with(
         &self,
@@ -424,17 +509,7 @@ impl ChatWidget {
             .active_cell
             .as_deref()
             .into_iter()
-            .chain(
-                self.realtime_conversation
-                    .pending_history_cells
-                    .iter()
-                    .chain(self.realtime_conversation.live_transcript_cells())
-                    .map(AsRef::as_ref),
-            )
-            .chain(
-                self.pending_rate_limit_reset_hint()
-                    .map(|cell| cell as &dyn HistoryCell),
-            );
+            .chain(self.live_auxiliary_cells());
         let mut lines = Vec::new();
         for cell in cells {
             let cell_lines = render_cell(cell, width);
@@ -446,12 +521,27 @@ impl ChatWidget {
         (!lines.is_empty()).then_some(lines)
     }
 
+    /// Discard offscreen renders. Only a successful terminal draw changes key routing.
+    pub(crate) fn begin_steer_hint_draw(&self) {
+        self.bottom_pane.take_painted_steer_hint();
+    }
+
+    pub(crate) fn finish_steer_hint_draw(&mut self) {
+        self.turn_lifecycle.steer_hint =
+            if self.bottom_pane.take_painted_steer_hint() && self.no_modal_or_popup_active() {
+                SteerHint::Pending
+            } else {
+                SteerHint::Hidden
+            };
+    }
+
     pub(crate) fn note_rendered_width(&self, width: u16) {
         self.last_rendered_width.set(Some(width));
     }
 }
 
 struct TranscriptAreaRenderable<'a> {
+    bidi_layout: bool,
     child: &'a dyn HistoryCell,
     top: u16,
     right: u16,
@@ -468,7 +558,10 @@ struct PersistentActiveCellLayout<'a> {
 impl Renderable for TranscriptAreaRenderable<'_> {
     fn render(&self, area: Rect, buf: &mut Buffer) {
         let area = self.child_area(area);
-        let lines = self.child.display_hyperlink_lines(area.width);
+        let mut lines = self.child.display_hyperlink_lines(area.width);
+        if self.bidi_layout {
+            crate::terminal_hyperlinks::bidi::paint_rows(&mut lines, usize::from(area.width));
+        }
         let paragraph = HyperlinkParagraph::new(&lines, Style::default());
         let y = if area.height == 0 {
             0

@@ -5,12 +5,14 @@
 #![recursion_limit = "256"]
 #![deny(clippy::print_stdout)]
 
+mod approval_warning;
 mod cli;
 mod daybreak;
 mod event_processor;
 mod event_processor_with_human_output;
 pub(crate) mod event_processor_with_jsonl_output;
 pub(crate) mod exec_events;
+mod mcp_log_filter;
 mod remote;
 mod worktree;
 
@@ -27,6 +29,8 @@ use codex_app_server_client::InProcessClientStartArgs;
 use codex_app_server_client::TypedRequestError;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ConfigWarningNotification;
+use codex_app_server_protocol::GetAuthStatusParams;
+use codex_app_server_protocol::GetAuthStatusResponse;
 use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::McpServerElicitationAction;
 use codex_app_server_protocol::McpServerElicitationRequest;
@@ -42,6 +46,7 @@ use codex_app_server_protocol::ThreadForkParams;
 use codex_app_server_protocol::ThreadForkResponse;
 use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadItemsListCursor;
 use codex_app_server_protocol::ThreadItemsListParams;
 use codex_app_server_protocol::ThreadItemsListResponse;
@@ -58,6 +63,8 @@ use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::ThreadUnsubscribeParams;
 use codex_app_server_protocol::ThreadUnsubscribeResponse;
+use codex_app_server_protocol::Turn;
+use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnInterruptParams;
 use codex_app_server_protocol::TurnInterruptResponse;
 use codex_app_server_protocol::TurnStartParams;
@@ -98,11 +105,11 @@ use codex_login::enforce_login_restrictions;
 use codex_login::is_workload_identity_selected;
 use codex_model_provider_info::LMSTUDIO_OSS_PROVIDER_ID;
 use codex_model_provider_info::OLLAMA_OSS_PROVIDER_ID;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_otel::set_parent_from_context;
 use codex_otel::traceparent_context_from_env;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
-use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::SandboxMode;
 use codex_protocol::config_types::TrustLevel;
 use codex_protocol::mcp_approval_meta::APPROVAL_KIND_KEY;
@@ -166,7 +173,6 @@ pub use exec_events::WebSearchItem;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::future::Future;
 use std::io::IsTerminal;
 use std::io::Read;
 use std::path::Path;
@@ -187,7 +193,8 @@ use crate::cli::Command as ExecCommand;
 use crate::event_processor::EventProcessor;
 
 const DEFAULT_ANALYTICS_ENABLED: bool = true;
-const EXEC_DEFAULT_LOG_FILTER: &str = "error,opentelemetry_sdk=off,opentelemetry_otlp=off";
+const EXEC_DEFAULT_LOG_FILTER: &str =
+    "error,codex_mcp_startup=warn,opentelemetry_sdk=off,opentelemetry_otlp=off";
 
 enum InitialOperation {
     ForkOnly,
@@ -234,7 +241,6 @@ struct ExecRunArgs {
     command: Option<ExecCommand>,
     config: Config,
     overrides: ConfigOverrides,
-    resume_approvals_reviewer_override: Option<codex_app_server_protocol::ApprovalsReviewer>,
     daybreak_override: Option<bool>,
     dangerously_bypass_approvals_and_sandbox: bool,
     exec_span: tracing::Span,
@@ -267,15 +273,20 @@ fn exec_root_span() -> tracing::Span {
     )
 }
 
-fn exec_stderr_env_filter() -> EnvFilter {
+fn exec_stderr_env_filter() -> (EnvFilter, Option<mcp_log_filter::McpWorkerFilter>) {
     // OTEL export is best-effort; keep exporter self-diagnostics out of
     // headless command output unless the caller opts in with RUST_LOG.
-    EnvFilter::try_from_default_env()
-        .or_else(|_| EnvFilter::try_new(EXEC_DEFAULT_LOG_FILTER))
-        .unwrap_or_else(|_| EnvFilter::new("error"))
+    match EnvFilter::try_from_default_env() {
+        Ok(filter) => (filter, None),
+        Err(_) => (
+            EnvFilter::try_new(EXEC_DEFAULT_LOG_FILTER).unwrap_or_else(|_| EnvFilter::new("error")),
+            Some(mcp_log_filter::McpWorkerFilter),
+        ),
+    }
 }
 
 pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result<()> {
+    remote::validate_cloud(&cli)?;
     if let Some(endpoint) = codex_app_server_client::resolve_remote_endpoint(
         cli.remote.clone(),
         cli.remote_auth_token_env.clone(),
@@ -295,6 +306,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         mut command,
         remote: _,
         remote_auth_token_env: _,
+        cloud,
         strict_config,
         shared,
         thread_source,
@@ -311,6 +323,11 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         output_schema: output_schema_path,
         mut config_overrides,
     } = cli;
+    if output_schema_path.is_some() && matches!(command, Some(ExecCommand::Review(_))) {
+        anyhow::bail!(
+            "--output-schema is not supported with `codex exec review`. Use `codex exec --output-schema` with a review prompt instead."
+        );
+    }
     if cyber_access_program.is_some() {
         match command.as_ref() {
             Some(ExecCommand::Review(_)) => {
@@ -325,6 +342,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     let mut shared = shared.into_inner();
     shared.take_auto_review_config_overrides(&mut config_overrides);
     let SharedCliOptions {
+        override_usage,
         images,
         model: model_cli_arg,
         oss,
@@ -365,10 +383,12 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
             supports_color::on_cached(Stream::Stderr).is_some(),
         ),
     };
+    let (stderr_env_filter, mcp_worker_filter) = exec_stderr_env_filter();
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_ansi(stderr_with_ansi)
         .with_writer(std::io::stderr)
-        .with_filter(exec_stderr_env_filter());
+        .with_filter(mcp_worker_filter)
+        .with_filter(stderr_env_filter);
 
     let sandbox_mode = if dangerously_bypass_approvals_and_sandbox {
         Some(SandboxMode::DangerFullAccess)
@@ -438,6 +458,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
                 .bind_bootstrap_auth(bootstrap_auth_config(&codex_home, &gate_bootstrap)?),
             gate_bootstrap.config_layer_stack.requirements_toml(),
             /*enable_codex_api_key_env*/ false,
+            /*resolution*/ None,
         )
         .await?;
         let gate_config = ConfigBuilder::default()
@@ -538,6 +559,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         bootstrap_auth_config,
         bootstrap_config.config_layer_stack.requirements_toml(),
         /*enable_codex_api_key_env*/ false,
+        /*resolution*/ None,
     )
     .await?;
     if let Some(worktree) = managed_worktree.as_ref() {
@@ -638,11 +660,10 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     };
 
     let overrides = ConfigOverrides {
+        use_search_mcp: None,
         model,
         review_model: None,
-        // Default to never ask for approvals in headless mode. Rebuild below if
-        // the fully resolved reviewer is AutoReview.
-        approval_policy: Some(AskForApproval::Never),
+        approval_policy: dangerously_bypass_approvals_and_sandbox.then_some(AskForApproval::Never),
         approvals_reviewer: None,
         sandbox_mode,
         permission_profile: None,
@@ -667,22 +688,15 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         additional_writable_roots: add_dir,
     };
 
-    let build_config = |overrides| {
-        ConfigBuilder::default()
-            .codex_home(codex_home.to_path_buf())
-            .cli_overrides(cli_kv_overrides.clone())
-            .harness_overrides(overrides)
-            .loader_overrides(loader_overrides.clone())
-            .strict_config(strict_config)
-            .cloud_config_bundle(cloud_config_bundle.clone())
-            .build()
-    };
-    let mut config = build_exec_config(
-        overrides.clone(),
-        dangerously_bypass_approvals_and_sandbox,
-        build_config,
-    )
-    .await?;
+    let mut config = ConfigBuilder::default()
+        .codex_home(codex_home.to_path_buf())
+        .cli_overrides(cli_kv_overrides.clone())
+        .harness_overrides(overrides.clone())
+        .loader_overrides(loader_overrides.clone())
+        .strict_config(strict_config)
+        .cloud_config_bundle(cloud_config_bundle.clone())
+        .build()
+        .await?;
     embedded_network_policy.activate(&mut config);
     #[allow(clippy::print_stderr)]
     if config
@@ -701,10 +715,6 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         .iter()
         .any(|(key, _)| key == "daybreak")
         .then_some(config.daybreak_enabled);
-    let resume_approvals_reviewer_override = cli_kv_overrides
-        .iter()
-        .any(|(key, _)| key == "approvals_reviewer")
-        .then(|| config.approvals_reviewer.into());
 
     #[allow(clippy::print_stderr)]
     match check_execpolicy_for_warnings(&config.config_layer_stack).await {
@@ -720,11 +730,40 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
 
     set_default_client_residency_requirement(config.enforce_residency.value());
 
-    if !is_workload_identity_selected()
+    // Cloud checks the saved ChatGPT login at connection time. The local check
+    // prefers CODEX_API_KEY and can clear the saved login on a mismatch.
+    if !cloud.enabled
+        && !is_workload_identity_selected()
         && let Err(err) = enforce_login_restrictions(&config.auth_config()).await
     {
         eprintln!("{err}");
         std::process::exit(1);
+    }
+
+    if cloud.enabled {
+        codex_app_server_client::cloud_backend::validate_cli_config(&config)
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        anyhow::ensure!(
+            skip_git_repo_check || get_git_repo_root(config.cwd.as_path()).is_some(),
+            "Not inside a trusted directory and --skip-git-repo-check was not specified."
+        );
+        let turn = remote::prepare(command, prompt, images, color, last_message_file, json_mode)?;
+        let model = if overrides.model.is_some()
+            || cli_kv_overrides.iter().any(|(key, _)| key == "model")
+        {
+            config.model.clone()
+        } else {
+            None
+        };
+        return remote::run_cloud(
+            turn,
+            &config,
+            model,
+            cloud.environment,
+            loader_overrides,
+            strict_config,
+        )
+        .await;
     }
 
     let otel = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -745,6 +784,22 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
             None
         }
     };
+    if let Some(metrics) = otel.as_ref().and_then(codex_otel::OtelProvider::metrics) {
+        let command_name = match &command {
+            None => "exec",
+            Some(ExecCommand::Resume(_)) => "exec_resume",
+            Some(ExecCommand::Fork(_)) => "exec_fork",
+            Some(ExecCommand::Review(_)) => "review",
+        };
+        override_usage.record(
+            config.analytics_enabled,
+            command_name,
+            "none",
+            |name, tags| {
+                let _ = metrics.counter(name, /*inc*/ 1, tags);
+            },
+        );
+    }
     codex_core::otel_init::record_process_start(otel.as_ref(), "codex_exec");
     codex_core::otel_init::install_sqlite_telemetry(otel.as_ref(), "codex_exec");
 
@@ -834,7 +889,6 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         command,
         config,
         overrides,
-        resume_approvals_reviewer_override,
         daybreak_override,
         dangerously_bypass_approvals_and_sandbox,
         exec_span: exec_span.clone(),
@@ -853,41 +907,6 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     })
     .instrument(exec_span)
     .await
-}
-
-async fn build_exec_config<BuildConfig, BuildFuture>(
-    overrides: ConfigOverrides,
-    preserve_headless_approval_policy: bool,
-    build_config: BuildConfig,
-) -> std::io::Result<Config>
-where
-    BuildConfig: Fn(ConfigOverrides) -> BuildFuture,
-    BuildFuture: Future<Output = std::io::Result<Config>>,
-{
-    let build_without_headless_approval_policy = || {
-        build_config(ConfigOverrides {
-            approval_policy: None,
-            ..overrides.clone()
-        })
-    };
-    match build_config(overrides.clone()).await {
-        Ok(config)
-            if config.approvals_reviewer == ApprovalsReviewer::AutoReview
-                && !preserve_headless_approval_policy =>
-        {
-            build_without_headless_approval_policy().await
-        }
-        Ok(config) => Ok(config),
-        Err(headless_error) if !preserve_headless_approval_policy => {
-            match build_without_headless_approval_policy().await {
-                Ok(config) if config.approvals_reviewer == ApprovalsReviewer::AutoReview => {
-                    Ok(config)
-                }
-                Ok(_) | Err(_) => Err(headless_error),
-            }
-        }
-        Err(headless_error) => Err(headless_error),
-    }
 }
 
 #[allow(clippy::print_stderr)]
@@ -937,7 +956,6 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         command,
         config,
         overrides,
-        resume_approvals_reviewer_override,
         daybreak_override,
         dangerously_bypass_approvals_and_sandbox,
         exec_span,
@@ -970,12 +988,14 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
 
     let mut event_processor: Box<dyn EventProcessor> = match json_mode {
         true => Box::new(EventProcessorWithJsonOutput::new(last_message_file.clone())),
-        _ => Box::new(EventProcessorWithHumanOutput::create_with_ansi(
+        false => Box::new(EventProcessorWithHumanOutput::create_with_ansi(
             stderr_with_ansi,
             Some(&config),
             last_message_file.clone(),
         )),
     };
+    #[cfg(unix)]
+    let interrupt_output = event_processor.output().enable_interrupts()?;
     if oss {
         // We're in the oss section, so provider_id should be Some
         // Let's handle None case gracefully though just in case
@@ -988,13 +1008,17 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                 ));
             }
         };
-        ensure_oss_provider_ready(provider_id, &config)
-            .await
-            .map_err(|e| anyhow::anyhow!("OSS setup failed: {e}"))?;
+        ensure_oss_provider_ready(
+            provider_id,
+            config.model_providers.get(provider_id),
+            config.model.as_deref(),
+            config.http_client_factory(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("OSS setup failed: {e}"))?;
     }
 
     let default_cwd = config.cwd.to_path_buf();
-    let default_approval_policy = config.permissions.approval_policy.value();
     let default_effort = config.model_reasoning_effort.clone();
 
     let (initial_operation, prompt_summary) = match (command.as_ref(), prompt, images) {
@@ -1117,11 +1141,50 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             })?,
     );
 
+    // An overridden endpoint may supply credentials upstream. Only reject a
+    // confirmed missing login for the built-in provider's default endpoint.
+    if !matches!(initial_operation, InitialOperation::ForkOnly)
+        && config.model_provider_id == OPENAI_PROVIDER_ID
+        && config.model_provider.base_url.is_none()
+        && !is_workload_identity_selected()
+        && let Ok(status) = client
+            .request_typed::<GetAuthStatusResponse>(ClientRequest::GetAuthStatus {
+                request_id: request_ids.next(),
+                params: GetAuthStatusParams {
+                    include_token: Some(false),
+                    refresh_token: Some(false),
+                },
+            })
+            .await
+        && status.requires_openai_auth == Some(true)
+        && status.auth_method.is_none()
+    {
+        let message = "Not logged in. Run `codex login` or set CODEX_API_KEY.";
+        if let Some(worktree) = &managed_worktree
+            && let Err(err) = worktree
+                .manager
+                .remove(&worktree.source_cwd, &worktree.checkout)
+        {
+            anyhow::bail!(
+                "{message} Could not remove unused checkout at {}: {err}. Remove it manually with `git worktree remove` when safe.",
+                worktree.checkout.display()
+            );
+        }
+        anyhow::bail!(message);
+    }
+
     let mut daybreak_enabled = config.daybreak_enabled;
-    let mut resumed_workspace_roots = None;
     let mut first_turn_cwd = Some(default_cwd);
     let mut first_turn_workspace_roots = None;
-    // Resolve resume and fork through existing app-server thread lifecycle APIs.
+    // Config can change while exec waits for stdin. Use the loaded thread's permissions.
+    let AppServerClient::InProcess(embedded_client) = &client else {
+        unreachable!("local exec uses an embedded app-server");
+    };
+    let read_permissions = async |thread: &AppServerThread| -> anyhow::Result<_> {
+        let id = ThreadId::from_string(&thread.id)?;
+        Ok(embedded_client.thread_permissions(id).await?)
+    };
+    let permissions;
     let (history_mode, fallback_session_configured) = if let Some(ExecCommand::Resume(args)) =
         command.as_ref()
     {
@@ -1132,29 +1195,18 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                 &client,
                 ClientRequest::ThreadResume {
                     request_id: request_ids.next(),
-                    params: thread_resume_params_from_config(
-                        &config,
-                        thread_id,
-                        &overrides,
-                        resume_approvals_reviewer_override,
-                    ),
+                    params: thread_resume_params_from_config(&config, thread_id, &overrides)?,
                 },
                 "thread/resume",
             )
             .await
             .map_err(anyhow::Error::msg)?;
-            let AppServerClient::InProcess(embedded_client) = &client else {
-                unreachable!("local exec uses an embedded app-server");
-            };
-            let thread_id = ThreadId::from_string(&response.thread.id)
-                .map_err(|err| anyhow::anyhow!("invalid resumed thread id: {err}"))?;
-            let permissions = embedded_client.thread_permissions(thread_id).await?;
+            permissions = read_permissions(&response.thread).await?;
             let session_configured =
                 session_configured_from_thread_resume_response(&response, permissions.profile)
                     .map_err(anyhow::Error::msg)?;
             // Resume already chose the cwd and environments, including any explicit -C.
             first_turn_cwd = None;
-            resumed_workspace_roots = Some(permissions.workspace_roots);
             if !overrides.additional_writable_roots.is_empty() {
                 let mut roots = response
                     .runtime_workspace_roots
@@ -1174,10 +1226,11 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             let response = start_thread(&client, &mut request_ids, &config, &thread_source)
                 .await
                 .map_err(anyhow::Error::msg)?;
-            let session_configured =
-                session_configured_from_thread_start_response(&response, &config)
+            permissions = read_permissions(&response.thread).await?;
+            let event =
+                session_configured_from_thread_start_response(&response, permissions.profile)
                     .map_err(anyhow::Error::msg)?;
-            (response.thread.history_mode, session_configured)
+            (response.thread.history_mode, event)
         }
     } else if let Some(ExecCommand::Fork(args)) = command.as_ref() {
         let source_args = crate::cli::ResumeArgs {
@@ -1209,13 +1262,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         } else {
             None
         };
-        let permissions = permissions_selection_from_config(&config);
-        let sandbox = permissions.is_none().then(|| {
-            sandbox_mode_from_permission_profile(
-                &config.permissions.effective_permission_profile(),
-                config.cwd.as_path(),
-            )
-        });
+        let settings = inherited_thread_permissions(&config, &overrides)?;
         let response: ThreadForkResponse = send_request_with_response(
             &client,
             ClientRequest::ThreadFork {
@@ -1228,10 +1275,10 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                     runtime_workspace_roots: Some(LegacyAppPathString::from_abs_paths(
                         &config.workspace_roots,
                     )),
-                    approval_policy: Some(config.permissions.approval_policy.value().into()),
-                    approvals_reviewer: resume_approvals_reviewer_override,
-                    sandbox: sandbox.flatten(),
-                    permissions,
+                    approval_policy: settings.approval_policy,
+                    approvals_reviewer: settings.approvals_reviewer,
+                    sandbox: settings.sandbox,
+                    permissions: settings.permissions,
                     config: thread_config_overrides_from_config(&config),
                     ephemeral: config.ephemeral,
                     thread_source: Some(thread_source.clone()),
@@ -1244,6 +1291,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         )
         .await
         .map_err(anyhow::Error::msg)?;
+        permissions = read_permissions(&response.thread).await?;
         let session_configured = session_configured_from_thread_response(
             &response.thread.session_id,
             &response.thread.id,
@@ -1257,7 +1305,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             response.service_tier,
             response.approval_policy.to_core(),
             response.approvals_reviewer.to_core(),
-            config.permissions.effective_permission_profile(),
+            permissions.profile,
             response.active_permission_profile.map(Into::into),
             response.cwd,
             response.reasoning_effort,
@@ -1272,9 +1320,10 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         let response = start_thread(&client, &mut request_ids, &config, &thread_source)
             .await
             .map_err(anyhow::Error::msg)?;
-        let session_configured = session_configured_from_thread_start_response(&response, &config)
+        permissions = read_permissions(&response.thread).await?;
+        let event = session_configured_from_thread_start_response(&response, permissions.profile)
             .map_err(anyhow::Error::msg)?;
-        (response.thread.history_mode, session_configured)
+        (response.thread.history_mode, event)
     };
 
     let primary_thread_id = fallback_session_configured.thread_id;
@@ -1289,6 +1338,13 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
     // Waiting for a later streamed `SessionConfigured` event adds up to 10s of
     // avoidable startup latency on the in-process path.
     let mut session_configured = fallback_session_configured;
+    if matches!(initial_operation, InitialOperation::UserTurn { .. }) {
+        approval_warning::warn_if_human_approval(
+            session_configured.approval_policy.into(),
+            session_configured.approvals_reviewer.into(),
+            /*flags_supported*/ true,
+        );
+    }
 
     exec_span.record("thread.id", primary_thread_id_for_span.as_str());
 
@@ -1297,13 +1353,11 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
     // With --add-dir, report the host's effective grant after turn/start applies the additions.
     let summary_after_turn_start = !json_mode && first_turn_workspace_roots.is_some();
     if !summary_after_turn_start {
-        let workspace_roots =
-            resumed_workspace_roots.unwrap_or_else(|| config.effective_workspace_roots());
         event_processor.print_config_summary(
             &config,
             &prompt_summary,
             &session_configured,
-            &workspace_roots,
+            &permissions.workspace_roots,
         );
     }
     if !json_mode
@@ -1318,14 +1372,24 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
     info!("Codex initialized with event: {session_configured:?}");
 
     let (interrupt_tx, interrupt_rx) = mpsc::unbounded_channel::<()>();
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            tracing::debug!("Keyboard interrupt");
-            let _ = interrupt_tx.send(());
+        #[cfg(unix)]
+        tokio::select! {
+            Ok(()) = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
         }
+        #[cfg(not(unix))]
+        if tokio::signal::ctrl_c().await.is_err() {
+            return;
+        }
+        let _ = interrupt_tx.send(());
+        #[cfg(unix)]
+        let _ = interrupt_output.send(event_processor::WriteStatus::Interrupted);
     });
 
-    let task_id = match initial_operation {
+    let (task_id, pending_review) = match initial_operation {
         InitialOperation::ForkOnly => {
             request_shutdown(&client, &mut request_ids, &primary_thread_id_for_span)
                 .await
@@ -1335,6 +1399,9 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                 .await
                 .map_err(|err| anyhow::anyhow!("in-process app-server shutdown failed: {err}"))?;
             event_processor.print_final_output(bound_output)?;
+            if event_processor.output().truncated() {
+                std::process::exit(1);
+            }
             return Ok(());
         }
         InitialOperation::UserTurn {
@@ -1345,14 +1412,10 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                 Some(program) => Some(program),
                 None if config.features.enabled(Feature::CliDaybreak) => {
                     daybreak::program_for_turn(
-                        &config.features,
+                        &config,
                         &client,
                         &mut request_ids,
-                        &session_configured.model,
-                        &session_configured.model_provider_id,
-                        config
-                            .model_providers
-                            .get(&session_configured.model_provider_id),
+                        &session_configured,
                         daybreak_enabled,
                     )
                     .await?
@@ -1378,7 +1441,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                         environments: None,
                         cwd: first_turn_cwd,
                         runtime_workspace_roots: first_turn_workspace_roots,
-                        approval_policy: Some(default_approval_policy.into()),
+                        approval_policy: None,
                         approvals_reviewer: None,
                         sandbox_policy: None,
                         permissions: None,
@@ -1399,9 +1462,6 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             .await
             .map_err(anyhow::Error::msg)?;
             if summary_after_turn_start {
-                let AppServerClient::InProcess(embedded_client) = &client else {
-                    unreachable!("local exec uses an embedded app-server");
-                };
                 let permissions = embedded_client
                     .thread_permissions(primary_thread_id)
                     .await?;
@@ -1415,7 +1475,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             }
             let task_id = response.turn.id;
             info!("Sent prompt with event ID: {task_id}");
-            task_id
+            (task_id, None)
         }
         InitialOperation::Review { review_request } => {
             let response: ReviewStartResponse = send_request_with_response(
@@ -1438,9 +1498,9 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                     turn: response.turn.clone(),
                 },
             ));
-            let task_id = response.turn.id;
+            let task_id = response.turn.id.clone();
             info!("Sent review request with event ID: {task_id}");
-            task_id
+            (task_id, Some(response.turn))
         }
     };
     exec_span.record("turn.id", task_id.as_str());
@@ -1451,6 +1511,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         ExecTurn {
             thread_id: primary_thread_id.to_string(),
             turn_id: task_id,
+            pending_review,
             ephemeral: config.ephemeral,
             history_mode,
         },
@@ -1464,6 +1525,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
 struct ExecTurn {
     thread_id: String,
     turn_id: String,
+    pending_review: Option<Turn>,
     ephemeral: bool,
     history_mode: ThreadHistoryMode,
 }
@@ -1479,6 +1541,7 @@ async fn finish_turn(
     let ExecTurn {
         thread_id,
         turn_id: task_id,
+        mut pending_review,
         ephemeral: thread_ephemeral,
         history_mode,
     } = turn;
@@ -1486,6 +1549,7 @@ async fn finish_turn(
     // Track whether a fatal error was reported by the server so we can
     // exit with a non-zero status for automation-friendly signaling.
     let mut error_seen = false;
+    let mut cloud_turn_started = matches!(client, AppServerClient::Cloud(_)).then_some(false);
     let mut interrupt_channel_open = true;
     let primary_thread_id_for_requests = thread_id;
     loop {
@@ -1501,7 +1565,12 @@ async fn finish_turn(
                         request_id: request_ids.next(),
                         params: TurnInterruptParams {
                             thread_id: primary_thread_id_for_requests.clone(),
-                            turn_id: task_id.clone(),
+                            // Local exec owns the thread. An untargeted interrupt also
+                            // works before the server announces the turn as active.
+                            turn_id: match &client {
+                                AppServerClient::InProcess(_) => String::new(),
+                                AppServerClient::Cloud(_) | AppServerClient::Remote(_) => task_id.clone(),
+                            },
                         },
                     },
                     "turn/interrupt",
@@ -1516,7 +1585,10 @@ async fn finish_turn(
         };
 
         let Some(server_event) = server_event else {
-            if matches!(client, AppServerClient::Remote(_)) {
+            if matches!(
+                client,
+                AppServerClient::Remote(_) | AppServerClient::Cloud(_)
+            ) {
                 anyhow::bail!("app-server disconnected before turn completion");
             }
             break;
@@ -1551,15 +1623,46 @@ async fn finish_turn(
                     &notification,
                     &primary_thread_id_for_requests,
                     &task_id,
+                    cloud_turn_started.as_mut(),
                 ) {
-                    maybe_backfill_turn_completed_items(
+                    if let Err(err) = maybe_backfill_turn_completed_items(
                         thread_ephemeral,
                         history_mode,
                         &client,
                         &mut request_ids,
                         &mut notification,
                     )
-                    .await;
+                    .await
+                    {
+                        if matches!(client, AppServerClient::Cloud(_))
+                            && matches!(&notification, ServerNotification::TurnCompleted(turn) if turn.turn.status == codex_app_server_protocol::TurnStatus::Completed)
+                        {
+                            anyhow::bail!("Could not recover the Cloud reply: {err}");
+                        }
+                        warn!("{err}");
+                    }
+
+                    // Exec announces the review before Git resolves its target. If setup
+                    // fails, no task exists to send the matching completion.
+                    if let ServerNotification::ItemCompleted(item) = &notification
+                        && matches!(
+                            item.item.payload,
+                            ThreadItemPayload::EnteredReviewMode { .. }
+                        )
+                    {
+                        pending_review = None;
+                    } else if let ServerNotification::Error(error) = &notification
+                        && !error.will_retry
+                        && let Some(mut turn) = pending_review.take()
+                    {
+                        let _ = event_processor.process_server_notification(notification);
+                        turn.status = codex_app_server_protocol::TurnStatus::Failed;
+                        notification =
+                            ServerNotification::TurnCompleted(TurnCompletedNotification {
+                                thread_id: primary_thread_id_for_requests.clone(),
+                                turn,
+                            });
+                    }
 
                     match event_processor.process_server_notification(notification) {
                         CodexStatus::Running => {}
@@ -1584,7 +1687,17 @@ async fn finish_turn(
             AppServerEvent::ThreadStreamDisconnected(error) => {
                 anyhow::bail!("app-server stream disconnected: {}", error.error.message)
             }
-            AppServerEvent::CloudInventoryChanged(_)
+            AppServerEvent::CloudInventoryChanged(Some(notification)) => {
+                if let ServerNotification::ThreadStatusChanged(status) = *notification
+                    && status.thread_id == primary_thread_id_for_requests
+                    && matches!(status.status, codex_app_server_protocol::ThreadStatus::Active { active_flags } if !active_flags.is_empty())
+                {
+                    anyhow::bail!(
+                        "Cloud thread {primary_thread_id_for_requests} is waiting for approval or user input. Open it in an interactive client to continue."
+                    );
+                }
+            }
+            AppServerEvent::CloudInventoryChanged(None)
             | AppServerEvent::ThreadStreamReconnected(_) => {}
             AppServerEvent::Lagged { skipped } => {
                 let message = lagged_event_warning_message(skipped);
@@ -1597,8 +1710,12 @@ async fn finish_turn(
     if let Err(err) = client.shutdown().await {
         warn!("in-process app-server shutdown failed: {err}");
     }
-    event_processor.print_final_output(bound_output)?;
-    if error_seen {
+    // An interrupt may have cut off a completed turn's last event. Do not
+    // report success or overwrite the last-message file in that case.
+    if !event_processor.output().truncated() {
+        event_processor.print_final_output(bound_output)?;
+    }
+    if error_seen || event_processor.output().truncated() {
         std::process::exit(1);
     }
 
@@ -1662,14 +1779,23 @@ fn thread_start_params_from_config(
     }
 }
 
-fn thread_resume_params_from_config(
+struct InheritedThreadPermissions {
+    approval_policy: Option<codex_app_server_protocol::AskForApproval>,
+    approvals_reviewer: Option<codex_app_server_protocol::ApprovalsReviewer>,
+    sandbox: Option<codex_app_server_protocol::SandboxMode>,
+    permissions: Option<String>,
+    explicit_permissions: bool,
+    runtime_workspace_roots: Option<Vec<LegacyAppPathString>>,
+}
+
+// Fork and resume both inherit approvals. Fork keeps the launch sandbox and
+// workspace roots, while resume changes those only when explicitly requested.
+fn inherited_thread_permissions(
     config: &Config,
-    thread_id: String,
     overrides: &ConfigOverrides,
-    approvals_reviewer_override: Option<codex_app_server_protocol::ApprovalsReviewer>,
-) -> ThreadResumeParams {
-    let permissions = permissions_selection_from_config(config);
-    let sandbox = if permissions.is_none() {
+) -> std::io::Result<InheritedThreadPermissions> {
+    let mut permissions = permissions_selection_from_config(config);
+    let mut sandbox = if permissions.is_none() {
         sandbox_mode_from_permission_profile(
             &config.permissions.effective_permission_profile(),
             config.cwd.as_path(),
@@ -1677,7 +1803,9 @@ fn thread_resume_params_from_config(
     } else {
         None
     };
-    // A process default is not a new choice for an existing thread.
+    // Only explicit approval choices should override the source thread.
+    let mut explicit_approval_policy = overrides.approval_policy.is_some();
+    let mut explicit_reviewer = overrides.approvals_reviewer.is_some();
     let mut explicit_permissions = overrides.sandbox_mode.is_some();
     let mut runtime_workspace_roots = None;
     for layer in config
@@ -1694,6 +1822,8 @@ fn thread_resume_params_from_config(
             )
         })
     {
+        explicit_approval_policy |= layer.config.get("approval_policy").is_some();
+        explicit_reviewer |= layer.config.get("approvals_reviewer").is_some();
         let legacy_workspace = layer
             .config
             .get("sandbox_workspace_write")
@@ -1709,21 +1839,70 @@ fn thread_resume_params_from_config(
                 Some(LegacyAppPathString::from_abs_paths(&config.workspace_roots));
         }
     }
-    ThreadResumeParams {
+    // If requirements downgraded an explicit sandbox to read-only, the server
+    // must validate the original selector with the saved approval policy. Sending
+    // the fallback would hide a disallowed full-access request paired with Never.
+    if explicit_permissions && sandbox == Some(codex_app_server_protocol::SandboxMode::ReadOnly) {
+        let layers = &config.config_layer_stack;
+        let toml = codex_core::config::deserialize_config_toml_with_base(
+            layers.effective_config(),
+            config.codex_home.as_path(),
+        )?;
+        match codex_config::resolve_permission_config(layers, &toml, overrides.sandbox_mode) {
+            Some(codex_config::PermissionConfig::Legacy { mode, .. }) => {
+                sandbox = Some(mode.into())
+            }
+            Some(codex_config::PermissionConfig::Named { id }) => {
+                permissions = Some(id.to_owned());
+                sandbox = None;
+            }
+            None => {}
+        }
+    }
+    Ok(InheritedThreadPermissions {
+        approval_policy: explicit_approval_policy
+            .then(|| config.permissions.approval_policy.value().into()),
+        approvals_reviewer: explicit_reviewer.then(|| {
+            config
+                .requested_approvals_reviewer
+                .unwrap_or(config.approvals_reviewer)
+                .into()
+        }),
+        sandbox,
+        permissions,
+        explicit_permissions,
+        runtime_workspace_roots,
+    })
+}
+
+fn thread_resume_params_from_config(
+    config: &Config,
+    thread_id: String,
+    overrides: &ConfigOverrides,
+) -> std::io::Result<ThreadResumeParams> {
+    let InheritedThreadPermissions {
+        approval_policy,
+        approvals_reviewer,
+        sandbox,
+        permissions,
+        explicit_permissions,
+        runtime_workspace_roots,
+    } = inherited_thread_permissions(config, overrides)?;
+    Ok(ThreadResumeParams {
         thread_id,
         model: config.model.clone(),
         model_provider: Some(config.model_provider_id.clone()),
         cwd: (overrides.cwd.is_some() || runtime_workspace_roots.is_some())
             .then(|| config.cwd.to_string_lossy().into_owned()),
         runtime_workspace_roots,
-        approval_policy: Some(config.permissions.approval_policy.value().into()),
-        approvals_reviewer: approvals_reviewer_override,
+        approval_policy,
+        approvals_reviewer,
         sandbox: sandbox.filter(|_| explicit_permissions),
         permissions: permissions.filter(|_| explicit_permissions),
         config: thread_config_overrides_from_config(config),
         exclude_turns: true,
         ..ThreadResumeParams::default()
-    }
+    })
 }
 
 fn thread_config_overrides_from_config(config: &Config) -> Option<HashMap<String, Value>> {
@@ -1735,7 +1914,7 @@ fn thread_config_overrides_from_config(config: &Config) -> Option<HashMap<String
 fn permissions_selection_from_config(config: &Config) -> Option<String> {
     config
         .permissions
-        .active_permission_profile()
+        .permission_profile_for_launch()
         .map(permission_profile_id_from_active_profile)
 }
 
@@ -1787,7 +1966,7 @@ where
 
 fn session_configured_from_thread_start_response(
     response: &ThreadStartResponse,
-    config: &Config,
+    permission_profile: PermissionProfile,
 ) -> Result<SessionConfiguredEvent, String> {
     session_configured_from_thread_response(
         &response.thread.session_id,
@@ -1802,7 +1981,7 @@ fn session_configured_from_thread_start_response(
         response.service_tier.clone(),
         response.approval_policy.to_core(),
         response.approvals_reviewer.to_core(),
-        config.permissions.effective_permission_profile(),
+        permission_profile,
         response.active_permission_profile.clone().map(Into::into),
         response.cwd.clone(),
         response.reasoning_effort.clone(),
@@ -1906,6 +2085,7 @@ fn should_process_notification(
     notification: &ServerNotification,
     thread_id: &str,
     turn_id: &str,
+    cloud_turn_started: Option<&mut bool>,
 ) -> bool {
     match notification {
         ServerNotification::ConfigWarning(_) | ServerNotification::DeprecationNotice(_) => true,
@@ -1960,7 +2140,10 @@ fn should_process_notification(
             notification.thread_id == thread_id && notification.turn_id == turn_id
         }
         ServerNotification::TurnStarted(notification) => {
-            notification.thread_id == thread_id && notification.turn.id == turn_id
+            // Cloud may deliver duplicate starts for the admitted turn.
+            notification.thread_id == thread_id
+                && notification.turn.id == turn_id
+                && !cloud_turn_started.is_some_and(|seen| std::mem::replace(seen, true))
         }
         _ => false,
     }
@@ -1972,15 +2155,15 @@ async fn maybe_backfill_turn_completed_items(
     client: &AppServerClient,
     request_ids: &mut RequestIdSequencer,
     notification: &mut ServerNotification,
-) {
+) -> anyhow::Result<()> {
     // In-process delivery may drop non-terminal item notifications under backpressure while still
     // guaranteeing `turn/completed`. Recover the completed turn's items before shutdown.
     if !should_backfill_turn_completed_items(thread_ephemeral, notification) {
-        return;
+        return Ok(());
     }
 
     let ServerNotification::TurnCompleted(payload) = notification else {
-        return;
+        return Ok(());
     };
 
     if history_mode == ThreadHistoryMode::Paginated {
@@ -1994,6 +2177,7 @@ async fn maybe_backfill_turn_completed_items(
                     request_id: request_ids.next(),
                     params: ThreadItemsListParams {
                         thread_id: payload.thread_id.clone(),
+                        defer_images: false,
                         turn_id: Some(payload.turn.id.clone()),
                         cursor,
                         limit: None,
@@ -2005,25 +2189,24 @@ async fn maybe_backfill_turn_completed_items(
             {
                 Ok(page) => page,
                 Err(err) => {
-                    warn!("thread/items/list failed during turn completion: {err}");
-                    return;
+                    anyhow::bail!("thread/items/list failed during turn completion: {err}");
                 }
             };
             for entry in page.data {
                 match ThreadItem::try_from(entry) {
                     Ok(item) => items.push(item),
                     Err(err) => {
-                        warn!(
+                        anyhow::bail!(
                             "thread/items/list returned an incomplete item during turn completion: {err}"
                         );
-                        return;
                     }
                 }
             }
             let Some(next) = page.next_cursor else { break };
             if !seen_cursors.insert(next.clone()) {
-                warn!("thread/items/list returned a repeated cursor during turn completion");
-                return;
+                anyhow::bail!(
+                    "thread/items/list returned a repeated cursor during turn completion"
+                );
             }
             cursor = Some(ThreadItemsListCursor::Opaque(next));
         }
@@ -2038,7 +2221,7 @@ async fn maybe_backfill_turn_completed_items(
             }
         }
         payload.turn.items = items;
-        return;
+        return Ok(());
     }
 
     let response = send_request_with_response::<ThreadReadResponse>(
@@ -2064,6 +2247,7 @@ async fn maybe_backfill_turn_completed_items(
             warn!("thread/read failed while backfilling turn items for turn completion: {err}");
         }
     }
+    Ok(())
 }
 
 /// Returns true only when `exec` can safely recover missing turn items from

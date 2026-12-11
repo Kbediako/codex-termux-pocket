@@ -8,6 +8,10 @@ use codex_protocol::error::Result;
 use codex_protocol::turn_input::CyberAccessProgram;
 use std::sync::Arc;
 
+pub use crate::session::turn_context::ContinuationCyberAccessProgram;
+pub use crate::session::turn_context::prepare_prediction;
+pub(crate) use crate::session::turn_context::record_prediction_source;
+
 /// Host requirement for every model request issued by this thread.
 ///
 /// Install in thread extension data before startup and reapply on cold resume.

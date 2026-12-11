@@ -1,3 +1,4 @@
+use super::environment::environment_has_full_disk_write;
 use super::input_queue::InputQueue;
 use super::mcp_refresh::McpRefresh;
 use super::retained_context::CodeModeMessageTasks;
@@ -14,8 +15,10 @@ use crate::agent::host::InheritedSessionId;
 use crate::agents_md_manager::AgentsMdManager;
 use crate::agents_md_manager::SessionInstructions;
 use crate::config::ConstraintError;
+use crate::config::is_builtin_permission_profile_name;
 use crate::environment_selection::ThreadEnvironments;
 use crate::environment_selection::TurnEnvironmentSnapshot;
+use crate::guardian_review::PreserveReviewWrites;
 use crate::hook_mcp_executor::CoreHookMcpExecutor;
 use crate::mcp_tool_call::McpToolApprovalContext;
 use crate::responses_metadata::CodexResponsesMetadata;
@@ -25,6 +28,7 @@ use crate::runtime_auth::RuntimeAuthSlot;
 use crate::shell_snapshot::ShellSnapshot;
 use crate::shell_snapshot::SnapshotCredentialBrokerState;
 use crate::state::ActiveTurn;
+use crate::thread_manager::RequiredResumeSessionId;
 use crate::turn_metadata::ExecutionMetadata;
 use codex_analytics::ThreadProductUpdate;
 use codex_attachment_store::AttachmentStore;
@@ -54,6 +58,7 @@ use codex_skills::SkillError;
 use codex_thread_context_ids::ThreadContextIds;
 use codex_utils_git_discovery::GitRootDiscovery;
 use codex_utils_path::replace_path_and_deduplicate;
+use futures::FutureExt;
 use std::sync::OnceLock;
 use tokio::sync::Semaphore;
 use tokio_util::task::TaskTracker;
@@ -73,9 +78,14 @@ pub(crate) struct AgentOutcomeReporting {
 /// A session has at most 1 running task at a time, and can be interrupted by user input.
 pub(crate) struct Session {
     pub(crate) thread_id: ThreadId,
+    pub(crate) is_resumed: bool,
     pub(crate) context_ids: ThreadContextIds,
     pub(crate) agent_runtime: AgentRuntimeServices,
     pub(crate) outcome_reporting: Option<AgentOutcomeReporting>,
+    /// Drain accepted settings writes and command approval results before closing the rollout.
+    pub(super) approval_publications: TaskTracker,
+    /// Finish saving review evidence even if the turn that recorded it is interrupted.
+    pub(super) preserve_review_writes: bool,
     pub(crate) installation_id: String,
     pub(super) tx_event: Sender<Event>,
     /// Installed by Guardian before its first review; forwards items and cancellation without
@@ -85,9 +95,9 @@ pub(crate) struct Session {
     pub(super) state: Mutex<SessionState>,
     /// Serializes initial prefix publication until its reference context is installed.
     pub(super) initial_context_publication: Semaphore,
-    /// Orders accepted settings commits and their persisted events with compaction checkpoints.
+    /// Orders settings, retained context and realtime carryover with compaction checkpoints.
     /// Keep this separate from `state` so storage I/O does not block runtime state access.
-    pub(super) thread_settings_persistence: Semaphore,
+    pub(super) thread_settings_persistence: Arc<Semaphore>,
     pub(super) code_mode_message_tasks: CodeModeMessageTasks,
     /// Serializes rebuild/apply cycles for the running proxy; each cycle
     /// rebuilds from the current SessionState while holding this lock.
@@ -96,6 +106,7 @@ pub(crate) struct Session {
     /// session.
     pub(super) features: ManagedFeatures,
     pub(super) isolation: codex_extension_api::SessionIsolation,
+    pub(super) skip_executor_capability_discovery: bool,
     pub(crate) tool_policy: Arc<codex_extension_api::ToolPolicy>,
     pub(crate) windows_sandbox_proxy_settings_mode:
         codex_sandboxing::WindowsSandboxProxySettingsMode,
@@ -108,7 +119,7 @@ pub(crate) struct Session {
     pub(crate) mcp_tool_approval_metadata: std::sync::Mutex<McpToolApprovalMetadataMap>,
     pub(super) mcp_elicitation_reviewer_handle: OnceLock<codex_mcp::ElicitationReviewerHandle>,
     pub(super) mcp_elicitation_lifecycle_handle: OnceLock<codex_mcp::ElicitationLifecycle>,
-    pub(super) mcp_prewarm_tx: async_channel::Sender<()>,
+    pub(super) mcp_prewarm_tx: async_channel::Sender<Option<W3cTraceContext>>,
     pub(super) mcp_prewarm_shutdown: CancellationToken,
     pub(super) mcp_prewarm_task: std::sync::Mutex<Option<JoinHandle<()>>>,
     pub(crate) conversation: Arc<RealtimeConversationManager>,
@@ -218,6 +229,7 @@ impl SessionConfiguration {
                 .windows_sandbox_type_from_config(),
             use_legacy_landlock: self.use_legacy_landlock,
             exec_policy: None,
+            plugins: Default::default(),
             mcp_policy: None,
             network_policy: None,
             selected_capability_roots: Vec::new(),
@@ -232,7 +244,7 @@ impl SessionConfiguration {
         &self,
         environments: &[TurnEnvironmentSelection],
     ) -> PermissionProfile {
-        let workspace_roots = ThreadEnvironments::primary_workspace_roots_for(environments);
+        let workspace_roots = ThreadEnvironments::default_workspace_roots_for(environments);
         self.permission_profile()
             .materialize_project_roots_with_workspace_roots(&workspace_roots)
     }
@@ -241,7 +253,7 @@ impl SessionConfiguration {
         &self,
         environments: &[TurnEnvironmentSelection],
     ) -> PermissionProfile {
-        ThreadEnvironments::primary_config_for(environments)
+        ThreadEnvironments::default_config_for(environments)
             .map(|config| {
                 config
                     .permission_profile
@@ -285,8 +297,9 @@ impl SessionConfiguration {
         environment_selections: Vec<TurnEnvironmentSelection>,
     ) -> ThreadConfigSnapshot {
         let workspace_roots =
-            ThreadEnvironments::primary_workspace_roots_for(&environment_selections);
-        let permission_profile = ThreadEnvironments::primary_config_for(&environment_selections)
+            ThreadEnvironments::default_workspace_roots_for(&environment_selections);
+        // TODO(anp): Render each selected environment's effective permissions in the thread summary.
+        let permission_profile = ThreadEnvironments::default_config_for(&environment_selections)
             .map(|config| config.permission_profile.clone())
             .unwrap_or_else(|| self.permission_profile_state.snapshot());
         ThreadConfigSnapshot {
@@ -332,7 +345,13 @@ impl SessionConfiguration {
         &self,
         environment_selections: &[TurnEnvironmentSelection],
     ) -> ThreadSettingsSnapshot {
+        let collaboration_mode = self.step_settings.mode_on_resume();
         ThreadSettingsSnapshot {
+            spawn_environment_ids: self
+                .original_config_do_not_use
+                .spawn_environment_ids
+                .clone(),
+            spawn_service_tier_override: self.step_settings.spawn_service_tier_override.clone(),
             model: self.step_settings.collaboration_mode.model().to_string(),
             model_provider_id: self.original_config_do_not_use.model_provider_id.clone(),
             service_tier: self.step_settings.service_tier.clone(),
@@ -342,13 +361,20 @@ impl SessionConfiguration {
                 .original_config_do_not_use
                 .requested_approvals_reviewer,
             permission_profile: self.materialized_permission_profile(environment_selections),
-            active_permission_profile: self.active_permission_profile(),
+            // Resume must re-resolve a named fallback's read restrictions. Built-in
+            // fallbacks have no custom rules and can retain their saved policy.
+            active_permission_profile: self.active_permission_profile().or_else(|| {
+                self.permission_profile_state
+                    .constrained_profile()
+                    .filter(|profile| !is_builtin_permission_profile_name(&profile.id))
+                    .cloned()
+            }),
             cwd: self.legacy_fallback_cwd.clone(),
             runtime_workspace_roots: Some(self.runtime_workspace_roots.clone()),
-            reasoning_effort: self.step_settings.collaboration_mode.reasoning_effort(),
+            reasoning_effort: collaboration_mode.reasoning_effort(),
             reasoning_summary: self.step_settings.reasoning_summary,
             personality: self.step_settings.personality,
-            collaboration_mode: self.step_settings.collaboration_mode.clone(),
+            collaboration_mode,
             disabled_plugin_ids: self.disabled_plugin_ids.clone(),
             guardian_retention: self.guardian_retention,
         }
@@ -383,7 +409,7 @@ impl SessionConfiguration {
             windows_sandbox_level: Some(self.windows_sandbox_level),
             summary: self.step_settings.reasoning_summary,
             service_tier: Some(self.step_settings.service_tier.clone()),
-            collaboration_mode: Some(self.step_settings.collaboration_mode.clone()),
+            collaboration_mode: Some(self.step_settings.mode_on_resume()),
             personality: self.step_settings.personality,
             disabled_plugin_ids: Some(self.disabled_plugin_ids.clone()),
             turn_extension_init: Some(self.turn_extension_init.clone()),
@@ -400,6 +426,9 @@ impl SessionConfiguration {
         super::environment::validate_environment_configs(
             environments,
             &self.original_config_do_not_use.features,
+            self.original_config_do_not_use
+                .spawn_environment_ids
+                .as_deref(),
         )
     }
 
@@ -407,7 +436,10 @@ impl SessionConfiguration {
         &self,
         environments: &[TurnEnvironmentSelection],
     ) -> StepSettingsConstraints<'_> {
-        let permission_profile = self.effective_permission_profile(environments);
+        let thread_full_write = |selection: &[TurnEnvironmentSelection]| {
+            self.file_system_sandbox_policy(selection)
+                .has_full_disk_write_access()
+        };
         StepSettingsConstraints {
             requirements: self
                 .original_config_do_not_use
@@ -418,9 +450,15 @@ impl SessionConfiguration {
                 .features
                 .enabled(Feature::GuardianApproval),
             trusted_guardian_reviewer: self.trusted_guardian_reviewer,
-            has_full_disk_write_access: permission_profile
-                .file_system_sandbox_policy()
-                .has_full_disk_write_access(),
+            has_full_disk_write_access: if environments.is_empty() {
+                thread_full_write(environments)
+            } else {
+                let profile = self.permission_profile_state.permission_profile();
+                environments.iter().any(|env| {
+                    environment_has_full_disk_write(env, profile)
+                        .unwrap_or_else(|| thread_full_write(std::slice::from_ref(env)))
+                })
+            },
         }
     }
 
@@ -512,13 +550,36 @@ impl SessionConfiguration {
         super::environment::validate_environment_configs(
             next_environments,
             &next_configuration.original_config_do_not_use.features,
+            self.original_config_do_not_use
+                .spawn_environment_ids
+                .as_deref(),
         )?;
         // Apply step settings last: the proposed permissions and environment
         // selections must be complete before deriving their validation constraints.
-        next_configuration.step_settings = Arc::new(self.step_settings.apply(
+        let mut next = self.step_settings.apply(
             &updates.step_settings,
             &next_configuration.step_settings_constraints(next_environments),
-        )?);
+        )?;
+        // Ordinary turns can echo the current effort. Only a thread edit or a
+        // different selection should replace the preference used on resume.
+        if let Some(previous) = &next.effort_before_override {
+            let current = &self.step_settings.collaboration_mode;
+            let mode = &mut next.collaboration_mode;
+            let model_changed = mode.model() != current.model();
+            if model_changed
+                && updates.step_settings.effort.is_none()
+                && updates.step_settings.collaboration_mode.is_none()
+            {
+                mode.settings.reasoning_effort.clone_from(previous);
+            }
+            if updates.persist_effort
+                || model_changed
+                || mode.settings.reasoning_effort != current.settings.reasoning_effort
+            {
+                next.effort_before_override = None;
+            }
+        }
+        next_configuration.step_settings = Arc::new(next);
         if let Some(reviewer) = updates
             .requested_approvals_reviewer
             .or(updates.step_settings.approvals_reviewer)
@@ -575,6 +636,8 @@ pub(crate) struct SessionSettingsUpdate {
     pub(crate) active_permission_profile: Option<ActivePermissionProfile>,
     pub(crate) windows_sandbox_level: Option<WindowsSandboxLevel>,
     pub(crate) service_tier_for_turn: Option<String>,
+    /// An explicit thread edit can make even the current temporary effort durable.
+    pub(crate) persist_effort: bool,
     /// An explicit settings reply waits for host acceptance and can retry an observed failure.
     pub(crate) host_acceptance_in_reply: bool,
     pub(crate) app_server_client_name: Option<String>,
@@ -770,10 +833,20 @@ impl Session {
     pub(crate) fn with_window_and_fork_metadata(
         &self,
         turn_context: &TurnContext,
-        responses_metadata: CodexResponsesMetadata,
+        mut responses_metadata: CodexResponsesMetadata,
         window_number: u64,
         context_window_id: ContextWindowId,
     ) -> CodexResponsesMetadata {
+        if matches!(
+            responses_metadata.request_kind,
+            Some(CodexResponsesRequestKind::Turn | CodexResponsesRequestKind::Compaction(_))
+        ) && crate::guardian::is_basic_session_source(&turn_context.session_source)
+        {
+            responses_metadata.guardian_replay_tool = self
+                .services
+                .thread_extension_data
+                .get::<codex_tools::ResponsesApiNamespace>();
+        }
         CodexResponsesMetadata {
             history_initialization: Some(self.history_initialization),
             window_number: Some(window_number),
@@ -818,6 +891,7 @@ impl Session {
         skills_service: Arc<HostSkillsService>,
         plugins_manager: Arc<PluginsManager>,
         mcp_manager: Arc<McpManager>,
+        network_proxy_hosting: crate::NetworkProxyHosting,
         code_mode_session_provider: Arc<dyn codex_code_mode::CodeModeSessionProvider>,
         extensions: Arc<codex_extension_api::ExtensionRegistry<crate::config::Config>>,
         mut thread_extension_init: ExtensionDataInit,
@@ -826,9 +900,11 @@ impl Session {
         reserved_thread_id: Option<ThreadId>,
         environment_manager: Arc<EnvironmentManager>,
         inherited_environments: Option<TurnEnvironmentSnapshot>,
+        inherited_model_id_mapping: Option<Arc<SessionModelIdMapping>>,
         analytics_events_client: Option<AnalyticsEventsClient>,
         image_store: Arc<dyn AttachmentStore>,
         thread_store: Arc<dyn ThreadStore>,
+        create_preparation: Option<ThreadStoreCreatePreparation>,
         resume_preparation: Option<ThreadStoreResumePreparation>,
         parent_rollout_thread_trace: ThreadTraceContext,
         attestation_provider: Option<Arc<dyn AttestationProvider>>,
@@ -951,6 +1027,11 @@ impl Session {
                 ));
             }
         };
+        if let Some(prediction) =
+            thread_extension_init.get::<super::turn_context::PredictionSource>()
+        {
+            prediction.require_shared_catalog(&models_manager)?;
+        }
         let required_cyber_access_programs =
             thread_extension_init.get::<crate::cyber_access_program::RequiredCyberAccessPrograms>();
         let inherited_session_id = thread_extension_init
@@ -962,6 +1043,9 @@ impl Session {
             )
             .into());
         }
+        let skip_executor_capability_discovery = thread_extension_init
+            .remove::<super::SkipExecutorCapabilityDiscovery>()
+            .is_some();
         let isolation = thread_extension_init
             .get::<codex_extension_api::SessionIsolation>()
             .map(|policy| *policy)
@@ -973,14 +1057,12 @@ impl Session {
                 .runtime()
                 .root_thread_instructions_provider(thread_id, instructions.thread_provider);
         }
-        // Ephemeral forks reuse cache routing, without sharing storage or lifecycle identity.
-        let fork_cache_key = match &initial_history {
+        let fork_source = match &initial_history {
             InitialHistory::Forked(items)
-                if config.ephemeral
-                    && !session_configuration.session_source.is_non_root_agent() =>
+                if !session_configuration.session_source.is_non_root_agent() =>
             {
                 items.iter().find_map(|item| match item {
-                    RolloutItem::SessionMeta(meta) => Some(meta.meta.session_id.to_string()),
+                    RolloutItem::SessionMeta(meta) => Some(meta.meta.session_id),
                     _ => None,
                 })
             }
@@ -989,14 +1071,35 @@ impl Session {
             | InitialHistory::Resumed(_)
             | InitialHistory::Forked(_) => None,
         };
-        let resumed_session_id = match &initial_history {
+        let ephemeral_fork_source = fork_source.filter(|_| config.ephemeral);
+        let resumed_meta = match &initial_history {
             InitialHistory::Resumed(resumed) => {
                 resumed.history.iter().find_map(|item| match item {
-                    RolloutItem::SessionMeta(meta_line) => Some(meta_line.meta.session_id),
+                    RolloutItem::SessionMeta(meta_line) => Some(&meta_line.meta),
                     _ => None,
                 })
             }
             InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => None,
+        };
+        let required_resume_session_id = thread_extension_init
+            .remove::<RequiredResumeSessionId>()
+            .map(|required| required.0);
+        // Recover a legacy V1 child's owner even if the current config disables agents.
+        let resumed_session_id = if required_resume_session_id.is_none()
+            && let Some(meta) = resumed_meta
+            && meta.session_id == SessionId::from(thread_id)
+            && matches!(
+                session_configuration.session_source,
+                SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
+            )
+            && let AgentControlInit::Local(control) = &agent_control
+        {
+            control
+                .resolve_agent_session_id(thread_id, Some(meta))
+                .await
+                .unwrap_or_default()
+        } else {
+            resumed_meta.map(|meta| meta.session_id)
         };
         // Legacy subagent rollouts synthesized session_id from their own thread ID.
         let resumed_session_id = resumed_session_id.filter(|session_id| {
@@ -1004,7 +1107,8 @@ impl Session {
                 || *session_id != SessionId::from(thread_id)
         });
         // session_id is equal to the root thread's ID.
-        let session_id = resumed_session_id
+        let session_id = required_resume_session_id
+            .or(resumed_session_id)
             .or(inherited_session_id)
             .unwrap_or_else(|| {
                 if session_configuration.session_source.is_non_root_agent() {
@@ -1013,6 +1117,24 @@ impl Session {
                     SessionId::from(thread_id)
                 }
             });
+        let owns_session = session_id == SessionId::from(thread_id);
+        // Hold the session (or independent fork source) across startup awaits.
+        let model_id_mapping = match inherited_model_id_mapping {
+            Some(mapping) if owns_session || mapping.session_id() == session_id => mapping,
+            None | Some(_) => {
+                let mapping_session_id = fork_source.filter(|_| owns_session).unwrap_or(session_id);
+                // A worker's rollout lifetime never selects the session's backing store.
+                let ephemeral =
+                    config.ephemeral && mapping_session_id == SessionId::from(thread_id);
+                super::model_id_mapping::for_session(
+                    mapping_session_id,
+                    agent_control.runtime(),
+                    thread_store.as_ref(),
+                    ephemeral,
+                )
+                .await
+            }
+        };
         let inherited_items = agent_control
             .runtime()
             .retained_items_for_fresh_child(&initial_history, &session_source)
@@ -1075,6 +1197,9 @@ impl Session {
                     Arc::default()
                 }
             });
+        let prevent_root_enrollment = thread_extension_init
+            .remove::<crate::agent::helper_daybreak::PreventRootEnrollment>()
+            .is_some();
         let mcp_thread_init = thread_extension_init.clone();
         let thread_extension_data = codex_extension_api::ExtensionData::new_with_init(
             thread_id.to_string(),
@@ -1099,10 +1224,16 @@ impl Session {
             InitialHistory::New | InitialHistory::Cleared
         ) && !session_source.is_non_root_agent()
             && config.features.enabled(Feature::DaybreakProgramPropagation)
+            && (!prevent_root_enrollment
+                || config
+                    .features
+                    .required_value(Feature::DaybreakProgramPropagation)
+                    == Some(true))
         {
             thread_extension_data.insert(crate::agent::helper_daybreak::Enrollment::Root);
         }
-        thread_extension_data.insert(crate::context::GuardianReviewEvidence::default());
+        let guardian_evidence = Arc::new(crate::context::GuardianReviewEvidence::default());
+        thread_extension_data.insert_arc(Arc::clone(&guardian_evidence));
         // Kick off independent async setup tasks in parallel to reduce startup latency.
         //
         // - initialize thread persistence with new or resumed session info
@@ -1127,6 +1258,22 @@ impl Session {
                             anyhow::anyhow!("new thread missing its initial window")
                         })?;
                         let auth = persistence_auth.await;
+                        let (history_base, last_inherited_turn_id, inherited_history_visibility) =
+                            match &fork_persistence {
+                                ForkPersistence::Copied | ForkPersistence::CopiedDeferred => {
+                                    (None, None, InheritedHistoryVisibility::Full)
+                                }
+                                ForkPersistence::Referenced {
+                                    history_base,
+                                    last_inherited_turn_id,
+                                    inherited_history_visibility,
+                                    ..
+                                } => (
+                                    *history_base,
+                                    last_inherited_turn_id.clone(),
+                                    *inherited_history_visibility,
+                                ),
+                            };
                         let params = CreateThreadParams {
                             attached_thread,
                             creator_user_id: auth.as_ref().and_then(CodexAuth::get_chatgpt_user_id),
@@ -1147,19 +1294,9 @@ impl Session {
                             selected_capability_roots: selected_capability_roots.clone(),
                             multi_agent_version: initial_multi_agent_version,
                             history_mode: session_configuration.history_mode,
-                            history_base: match &fork_persistence {
-                                ForkPersistence::Copied | ForkPersistence::CopiedDeferred => None,
-                                ForkPersistence::Referenced { history_base, .. } => *history_base,
-                            },
-                            inherited_history_visibility: match &fork_persistence {
-                                ForkPersistence::Copied | ForkPersistence::CopiedDeferred => {
-                                    InheritedHistoryVisibility::Full
-                                }
-                                ForkPersistence::Referenced {
-                                    inherited_history_visibility,
-                                    ..
-                                } => *inherited_history_visibility,
-                            },
+                            history_base,
+                            last_inherited_turn_id,
+                            inherited_history_visibility,
                             subagent_history_start_ordinal: None,
                             initial_window_id: ids.initial_window_id.clone(),
                             runtime_workspace_roots: Some(config.workspace_roots.clone()),
@@ -1176,13 +1313,30 @@ impl Session {
                                 Arc::clone(&thread_store),
                                 params,
                                 items,
+                                create_preparation,
                                 guard,
                             )
                             .await?
                         } else {
-                            guard
-                                .acquire(LiveThread::create(Arc::clone(&thread_store), params))
-                                .await?
+                            match create_preparation {
+                                Some(preparation) => {
+                                    guard
+                                        .acquire(LiveThread::create_with_preparation(
+                                            Arc::clone(&thread_store),
+                                            params,
+                                            preparation,
+                                        ))
+                                        .await?
+                                }
+                                None => {
+                                    guard
+                                        .acquire(LiveThread::create(
+                                            Arc::clone(&thread_store),
+                                            params,
+                                        ))
+                                        .await?
+                                }
+                            }
                         }
                     }
                     InitialHistory::Resumed(resumed_history) => {
@@ -1277,7 +1431,7 @@ impl Session {
                         disabled_plugin_ids: &mcp_disabled_plugin_ids,
                         environments: McpEnvironmentScope::Selected(environment_selections),
                     },
-                    /*ready_selected_capability_roots*/ &[],
+                    /*ready_selected_capability_roots*/ Vec::new(),
                     /*executor_capability_discovery*/ None,
                     /*executor_capability_discovery_v2*/ None,
                 )
@@ -1303,8 +1457,27 @@ impl Session {
             .map(|policy| codex_history::MessageRetention { thread_id, policy });
         // Keep the large initialization future out of callers' stack frames.
         let session_result: anyhow::Result<Arc<Self>> = Box::pin(async {
+            // Only an independent fork copies assignments into a new session.
+            let model_id_mapping = if model_id_mapping.session_id() == session_id {
+                model_id_mapping
+            } else {
+                let store = super::model_id_mapping::store(thread_store.as_ref(), config.ephemeral)?;
+                let mapping = model_id_mapping.fork(session_id, store).await.map_err(|err| {
+                    anyhow::anyhow!("failed to copy session model IDs for fork: {err:#}")
+                })?;
+                Arc::new(mapping)
+            };
             if let InitialHistory::Resumed(resumed) = &mut initial_history {
                 if let Some(history) = resume_context {
+                    // The store can refresh the history while acquiring the rollout writer.
+                    if let Some(session_id) = required_resume_session_id
+                        && !Arc::ptr_eq(&history, &resumed.history)
+                    {
+                        local_agent_runtime
+                            .control(session_id)
+                            .ensure_resume_history_in_session(thread_id, &history, session_id)
+                            .await?;
+                    }
                     resumed.history = history;
                     resumed.history_revision = None;
                 }
@@ -1544,6 +1717,9 @@ impl Session {
                 ShellSnapshot::disabled()
             };
             let inherited_environments = inherited_environments.unwrap_or_default();
+            let executor_discovery = (!skip_executor_capability_discovery
+                && config.features.enabled(Feature::ExecutorCapabilityDiscoveryV2))
+            .then(|| thread_extension_data.get_or_init(super::ExecutorDiscovery::default));
             let turn_environments = Arc::new(ThreadEnvironments::new(
                 environment_manager,
                 default_shell.clone(),
@@ -1554,9 +1730,7 @@ impl Session {
                 shell_snapshot,
                 inherited_environments.clone(),
                 config.features.enabled(Feature::DeferredExecutor),
-                config.features.enabled(Feature::ExecutorCapabilityDiscoveryV2).then(|| {
-                    thread_extension_data.get_or_init(super::ExecutorDiscovery::default)
-                }),
+                executor_discovery,
             ));
             turn_environments.update_configured_selections(environment_selections);
             let configured_environments = turn_environments.configured_snapshot_now();
@@ -1579,7 +1753,7 @@ impl Session {
                 otel.name = "session_init.plugin_skill_warmup",
             ));
             let thread_name_lookup = async {
-                if config.ephemeral && matches!(&initial_history, InitialHistory::Forked(_)) {
+                if config.ephemeral && !matches!(&initial_history, InitialHistory::Resumed(_)) {
                     None
                 } else {
                     thread_title_from_thread_store(live_thread.as_ref(), &thread_store, thread_id)
@@ -1590,14 +1764,15 @@ impl Session {
                 "session_init.thread_name_lookup",
                 otel.name = "session_init.thread_name_lookup",
             ));
-            let (instruction_refresh, plugin_skill_errors, thread_name) = tokio::join!(
-                agents_md_manager.refresh(config.as_ref(), &resolved_environments),
-                plugin_skill_warmup,
-                thread_name_lookup,
-            );
-            let (agents_md_result, instruction_warnings) = instruction_refresh;
-            // TODO(anp): Present AGENTS.md discovery errors more clearly to the user.
-            agents_md_result?;
+            // A stalled instruction read can also block skill discovery on the same executor.
+            let (instruction_warnings, plugin_skill_errors, thread_name) = tokio::try_join!(
+                // TODO(anp): Present AGENTS.md discovery errors more clearly to the user.
+                agents_md_manager
+                    .refresh(config.as_ref(), &resolved_environments)
+                    .map(|(result, warnings)| result.map(|_| warnings)),
+                plugin_skill_warmup.map(Ok),
+                thread_name_lookup.map(Ok),
+            )?;
             post_session_configured_events.extend(instruction_warnings.into_iter().map(
                 |message| Event {
                     id: INITIAL_SUBMIT_ID.to_owned(),
@@ -1624,6 +1799,9 @@ impl Session {
                     retention,
                 ),
             );
+            state
+                .history
+                .attach_guardian_evidence_changes(Arc::downgrade(&guardian_evidence));
             if matches!(initial_history, InitialHistory::Resumed(_)) {
                 state.persisted_dynamic_tools = initial_history
                     .get_dynamic_tools()
@@ -1675,9 +1853,11 @@ impl Session {
                     spec,
                     current_exec_policy.as_ref(),
                     config.permissions.permission_profile(),
+                    network_proxy_hosting,
                     config.effective_local_windows_sandbox_type(),
                     network_policy_decider.as_ref().map(Arc::clone),
-                    Some(build_blocked_request_observer(Arc::clone(&network_approval))),
+                    (network_proxy_hosting == crate::NetworkProxyHosting::Local)
+                        .then(|| build_blocked_request_observer(Arc::clone(&network_approval))),
                     managed_network_requirements_configured,
                     network_proxy_audit_metadata.clone(),
                 )
@@ -1688,7 +1868,7 @@ impl Session {
                         managed_network_requirements_enabled,
                 ))
                 .await?;
-                (Some(network_proxy), Some(session_network_proxy))
+                (Some(network_proxy), session_network_proxy)
             } else {
                 (None, None)
             };
@@ -1700,7 +1880,7 @@ impl Session {
                     .is_some_and(crate::config::NetworkProxySpec::credential_broker_enabled)
             {
                 turn_environments.set_snapshot_credential_broker(
-                    SnapshotCredentialBrokerState::Ready(network_proxy.proxy()),
+                    SnapshotCredentialBrokerState::for_proxy(network_proxy.proxy()),
                 );
             }
 
@@ -1780,7 +1960,9 @@ impl Session {
                             mcp_runtime.restore_resource_origin_checkpoint(checkpoint);
                         }
                     }
-                    RolloutItem::EventMsg(event) => mcp_runtime.observe_event(event),
+                    RolloutItem::EventMsg { event, .. } => {
+                        mcp_runtime.observe_event(event);
+                    }
                     RolloutItem::DynamicToolsUpdated { .. }
                     | RolloutItem::SessionMeta(_)
                     | RolloutItem::ResponseItem(_)
@@ -1861,8 +2043,6 @@ impl Session {
                 };
             let executed_tool_calls =
                 crate::state::ExecutedToolCalls::new(&config.features, &initial_history);
-            let codex_responses_headers =
-                thread_extension_data.get::<crate::CodexResponsesHeaders>();
             // Ephemeral title requests use request-level effort even when managed settings
             // enable overrides. The client-supplied tag selects cache behavior, not permissions.
             let title_request = config.ephemeral
@@ -1887,7 +2067,8 @@ impl Session {
                 config.features.enabled(Feature::ContentItemKinds),
                 reasoning_effort_override_enabled,
                 config.features.enabled(Feature::EnableRequestCompression),
-                config.features.enabled(Feature::RuntimeMetrics),
+                config.features.enabled(Feature::RuntimeMetrics)
+                    || config.features.enabled(Feature::CriticalPathTiming),
                 Self::build_model_client_beta_features_header(config.as_ref()),
                 /*concurrent_reasoning_summaries_enabled*/
                 config
@@ -1904,6 +2085,11 @@ impl Session {
                 workspace_routing.as_ref().clone(),
                 extensions.model_request_contributors().to_vec(),
             )
+            .with_guardian_reply_rendering(
+                thread_extension_data
+                    .get::<crate::client::QuoteGuardianReplies>()
+                    .is_some(),
+            )
             .with_budget_policy(budget_policy.clone())
             .with_executed_tool_calls(executed_tool_calls.clone())
             .with_restored_history(matches!(
@@ -1916,9 +2102,9 @@ impl Session {
                     &session_configuration.session_source,
                     session_configuration.parent_thread_id,
                 )
-                .or(fork_cache_key),
+                .or_else(|| ephemeral_fork_source.map(|source| source.to_string())),
                 tx_event.clone(),
-                codex_responses_headers,
+                &thread_extension_data,
                 crate::cyber_access_program::ApiKeyCyberAccessPrograms::from_config(&config),
                 required_cyber_access_programs,
             );
@@ -2000,6 +2186,7 @@ impl Session {
                 budget_policy,
                 agent_control,
                 network_proxy: arc_swap::ArcSwapOption::from(network_proxy.map(Arc::new)),
+                network_proxy_hosting,
                 network_proxy_audit_metadata,
                 managed_network_requirements_configured,
                 network_approval: Arc::clone(&network_approval),
@@ -2011,6 +2198,7 @@ impl Session {
                 time_provider,
                 model_client,
                 executed_tool_calls: executed_tool_calls.clone(),
+                critical_path_blockers: Default::default(),
                 code_mode_service: crate::tools::code_mode::CodeModeService::new(
                     thread_id,
                     Arc::clone(&code_mode_session_provider),
@@ -2018,25 +2206,33 @@ impl Session {
                     executed_tool_calls,
                 ),
                 tool_search_handler_cache: Default::default(),
+                model_id_mapping,
                 turn_environments: Arc::clone(&turn_environments),
             };
             let (mcp_prewarm_tx, mcp_prewarm_rx) = async_channel::bounded(1);
             let sess = Arc::new(Session {
                 thread_id,
+                is_resumed: matches!(initial_history, InitialHistory::Resumed(_)),
                 context_ids,
                 agent_runtime,
                 outcome_reporting,
+                approval_publications: TaskTracker::new(),
+                preserve_review_writes: services
+                    .thread_extension_data
+                    .get::<PreserveReviewWrites>()
+                    .is_some(),
                 installation_id,
                 tx_event: tx_event.clone(),
                 parent_observer_event_tx: OnceLock::new(),
                 agent_status,
                 state: Mutex::new(state),
                 initial_context_publication: Semaphore::new(/*permits*/ 1),
-                thread_settings_persistence: Semaphore::new(/*permits*/ 1),
+                thread_settings_persistence: Arc::new(Semaphore::new(/*permits*/ 1)),
                 code_mode_message_tasks: CodeModeMessageTasks::default(),
                 managed_network_proxy_refresh_lock: Semaphore::new(/*permits*/ 1),
                 features: config.features.clone(),
                 isolation,
+                skip_executor_capability_discovery,
                 tool_policy,
                 windows_sandbox_proxy_settings_mode,
                 multi_agent_version,
@@ -2147,7 +2343,7 @@ impl Session {
                                 &resolved_environment_selections,
                             ),
                         },
-                        /*ready_selected_capability_roots*/ &[],
+                        /*ready_selected_capability_roots*/ Vec::new(),
                         /*executor_capability_discovery*/ None,
                         /*executor_capability_discovery_v2*/ None,
                     )
@@ -2189,6 +2385,13 @@ impl Session {
                 InitialHistory::New => codex_hooks::SessionStartSource::Startup,
                 InitialHistory::Cleared => codex_hooks::SessionStartSource::Clear,
             };
+
+            // A restricted child can be interrupted before its first turn checkpoints settings.
+            if matches!(initial_history, InitialHistory::New) && config.spawn_environment_ids.is_some() {
+                sess.checkpoint_thread_settings().await.map_err(|err| {
+                    CodexErr::Fatal(format!("failed to persist child environment selection: {err}"))
+                })?;
+            }
 
             // record_initial_history can emit events. We record only after the SessionConfiguredEvent is emitted.
             Box::pin(sess.record_initial_history(initial_history)).await;

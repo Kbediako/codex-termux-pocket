@@ -35,6 +35,7 @@ pub use cloud::CloudOperation;
 pub use cloud::CloudRecoveryRelease;
 pub use cloud::CloudRequestHandle;
 pub use cloud::CloudUserMessageReceipt;
+pub use cloud::PreparedResumeEnded;
 pub use cloud_backend::CloudRecoverySignInChanged;
 mod server_request;
 pub use server_request::AppServerReplyHandle;
@@ -643,6 +644,21 @@ impl InProcessAppServerRequestHandle {
 }
 
 impl AppServerRequestHandle {
+    /// Lists uploaded skills using the account bound to this native Cloud connection.
+    /// A missing inventory means discovery failed but the account was reverified.
+    pub async fn cloud_account_skills(
+        &self,
+    ) -> color_eyre::eyre::Result<Option<Vec<codex_core_plugins::remote::AccountSkill>>> {
+        match self {
+            Self::Cloud(handle) => handle.uploaded_skills().await,
+            Self::InProcess(_) | Self::Remote(_) => {
+                color_eyre::eyre::bail!(
+                    "Account skill discovery requires the native Cloud transport."
+                );
+            }
+        }
+    }
+
     /// Starts a native Cloud thread with a saved config or a default project checkout.
     pub async fn start_cloud_thread_with_environment(
         &self,
@@ -1116,6 +1132,7 @@ mod tests {
             thread_id: "thread".to_string(),
             turn: codex_app_server_protocol::Turn {
                 id: "turn".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),

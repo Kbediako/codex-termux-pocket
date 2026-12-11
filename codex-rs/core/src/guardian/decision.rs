@@ -5,7 +5,6 @@ use codex_analytics::IncompleteReason;
 use codex_async_utils::THREAD_STACK_SIZE_BYTES;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::openai_models::GuardianScope;
-use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::ReviewDecision;
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -56,20 +55,6 @@ pub(crate) fn decide_approval(
 ) -> futures::future::BoxFuture<'static, Option<ReviewDecision>> {
     let mut context: GuardianReviewContext = context.into();
     let request: ReviewAction = request.into();
-    let bind_reviewer = |session: &Session| {
-        session
-            .services
-            .thread_extension_data
-            .get::<Arc<dyn crate::guardian_review::AttachedReviewer>>()
-            .map(|reviewer| Arc::clone(reviewer.as_ref()).bind())
-    };
-    // Only Never can grant full access. Bind other requests before scheduling as usual.
-    let may_have_full_access = context.approval_policy == AskForApproval::Never;
-    let attached_reviewer = if may_have_full_access {
-        None
-    } else {
-        bind_reviewer(&session)
-    };
     // Bind the invocation before scheduling. Async review cleanup can outlive
     // the decision, but must not extend the time blocking this tool.
     let review_timing = if context
@@ -111,11 +96,24 @@ pub(crate) fn decide_approval(
     } else {
         None
     };
+    // A network decision can outlive its original tool timer. Keep overlapping
+    // Code Mode stages incomplete for the decision's full lifetime.
+    let network_review = matches!(
+        &request.request,
+        Ok(GuardianApprovalRequest::NetworkAccess { .. })
+    );
+    let review_blocker = (network_review || review_timing.is_none()).then(|| {
+        session
+            .services
+            .critical_path_blockers
+            .start(IncompleteReason::UnattributedReview)
+    });
     context.review_execution = review_timing
         .as_ref()
         .and_then(codex_direct_tool_timing::ToolBlockingTimingGuard::review_execution);
     Box::pin(async move {
         let _review_timing = review_timing;
+        let _review_blocker = review_blocker;
         let (_, history_reset) = session.history_reset().await;
         let cancellation = match options.external_cancel.take() {
             Some(external) => crate::exec::cancel_when_either(external, history_reset.clone()),
@@ -151,29 +149,45 @@ pub(crate) fn decide_approval(
                     .can_set(&ApprovalsReviewer::User)
                     .is_err()
             });
-        let full_access = context.environments().has_full_access(
+        let has_full_access = context.environments().has_full_access(
             context.approval_policy,
             &turn.config.permissions.effective_permission_profile(),
         );
-        let attached_reviewer = if may_have_full_access && !full_access {
-            bind_reviewer(&session)
+        let requires_encrypted_review = require_guardian && context.encrypted_mcp_call.is_some();
+        let full_access = has_full_access && !requires_encrypted_review;
+        let attached_reviewer = if full_access {
+            None
         } else {
-            attached_reviewer
+            session
+                .services
+                .thread_extension_data
+                .get::<Arc<dyn crate::guardian_review::AttachedReviewer>>()
+                .map(|reviewer| Arc::clone(reviewer.as_ref()))
         };
-        let mut require_synchronous_review =
-            options.require_synchronous_review || attached_reviewer.is_some();
-        if let Some(assessment) = &context.serving_assessment {
+        let mut require_synchronous_review = options.require_synchronous_review
+            || context.hook_rewrote_input
+            || attached_reviewer.is_some();
+        let host_deadline = session.host_guardian_context().map(|_| {
+            codex_guardian_reviewer::ReviewDeadline::from_timeout(
+                turn.config.guardian_review_timeout,
+            )
+        });
+        if !require_synchronous_review && let Some(assessment) = &context.serving_assessment {
             let permissions = request.request.as_ref().ok().and_then(|request| {
                 super::permissions::for_environment(&context, request.target_environment_id()).ok()
             });
-            require_synchronous_review |= !assessment.authorization.local.retained_context_complete
+            require_synchronous_review = !assessment.authorization.local.retained_context_complete
                 || permissions.as_ref() != Some(&assessment.authorization.permissions)
-                || assessment.authorization
-                    != super::ScoreAuthorization::for_session(
+                || !codex_guardian_reviewer::with_root_evidence_limits(
+                    host_deadline,
+                    &cancellation,
+                    super::ScoreAuthorization::for_session(
                         &session,
                         &assessment.authorization.permissions,
-                    )
-                    .await;
+                    ),
+                )
+                .await
+                .is_ok_and(|current| assessment.authorization == current);
             // MCP prepares the call after the response is scored. The score must
             // also match the rules of the server that will handle the call.
             if !require_synchronous_review
@@ -189,6 +203,7 @@ pub(crate) fn decide_approval(
             }
         }
         let retried = reasons.retry.is_some();
+        let request = Arc::new(request);
         let decision = codex_guardian_reviewer::ReviewRequest {
             sampling_model: &context.model_info.slug,
             turn_id: &turn.sub_id,
@@ -198,7 +213,7 @@ pub(crate) fn decide_approval(
                 session: Arc::clone(&session),
                 history_reset: history_reset.clone(),
                 context: context.clone(),
-                request: request.clone(),
+                request: Arc::clone(&request),
                 reasons,
                 options,
             },
@@ -220,6 +235,7 @@ pub(crate) fn decide_approval(
             full_access,
             cancellation: cancellation.clone(),
             timeout: turn.config.guardian_review_timeout,
+            host_deadline,
             // Keep the existing turn-level reporting policy during this ownership move.
             model: turn.model_info(),
             telemetry: &turn.session_telemetry,

@@ -5,6 +5,7 @@ use std::fmt;
 
 use codex_http_client::validate_endpoint_url;
 use http::header::HeaderName;
+use http::header::HeaderValue;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -105,6 +106,25 @@ impl Default for GatewayOAuthDelivery {
 }
 
 impl GatewayOAuthDelivery {
+    /// Encode only the Gateway credential. The caller owns the destination and other headers.
+    pub fn header(&self, token: &str) -> Result<(HeaderName, HeaderValue), String> {
+        if token.is_empty() {
+            return Err("gateway access token is empty".into());
+        }
+        let (name, value) = match self {
+            Self::Header { name, scheme } => (
+                HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| "invalid gateway header".to_string())?,
+                format!("{scheme} {token}"),
+            ),
+            Self::Cookie { name } => (http::header::COOKIE, format!("{name}={token}")),
+        };
+        let mut value = HeaderValue::from_str(&value)
+            .map_err(|_| "invalid gateway OAuth token header".to_string())?;
+        value.set_sensitive(true);
+        Ok((name, value))
+    }
+
     fn is_authorization_bearer(&self) -> bool {
         matches!(self, Self::Header { name, scheme } if name.eq_ignore_ascii_case("authorization") && scheme.eq_ignore_ascii_case("bearer"))
     }
@@ -185,16 +205,19 @@ impl GatewayOAuthConfig {
                 }
             }
         }
-        if self.requires_gateway_origin()
-            && let Some(catalog) = provider.model_catalog_url.as_deref()
-            && validate_endpoint_url(catalog, "model_catalog_url")?.origin() != gateway.origin()
-        {
-            return Err(
-                "Codex would send gateway credentials to a different model catalog. Set model_catalog_url \
-                 to a URL with the same scheme, host, and port as base_url, or remove model_catalog_url \
-                 to use the gateway's catalog."
-                    .into(),
-            );
+        if self.requires_gateway_origin() {
+            for (field, target) in [
+                ("model_catalog_url", provider.model_catalog_url.as_deref()),
+                ("usage_url", provider.usage_url.as_deref()),
+            ] {
+                if let Some(target) = target
+                    && validate_endpoint_url(target, field)?.origin() != gateway.origin()
+                {
+                    return Err(format!(
+                        "Codex would send gateway credentials to another origin. Set {field} to a URL with the same scheme, host, and port as base_url, or remove {field}."
+                    ));
+                }
+            }
         }
         let gateway_header = if self.delivery().is_authorization_bearer() {
             if provider.is_gcp() {

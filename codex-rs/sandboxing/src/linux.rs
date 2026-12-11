@@ -4,11 +4,110 @@ use crate::LinuxSandboxPidNamespace;
 use crate::SandboxExecRequest;
 use crate::SandboxTransformError;
 use crate::manager::SandboxBackend;
+use crate::manager::launch::LinuxBinding;
 use codex_network_proxy::ManagedNetworkSandboxContext;
+#[cfg(any(target_os = "linux", test))]
 use codex_protocol::models::PermissionProfile;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::ffi::OsStr;
 use std::path::Path;
+
+#[cfg(target_os = "linux")]
+pub(crate) mod pinned {
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+
+    static SELF_HELPER: OnceLock<SelfHelper> = OnceLock::new();
+
+    type SealBwrap = Box<dyn FnMut() -> io::Result<Option<File>> + Send>;
+
+    enum SealedBwrap {
+        Pending(SealBwrap),
+        Ready(Option<File>),
+        Rejected,
+        Unsupported,
+    }
+
+    struct SelfHelper {
+        exe: PathBuf,
+        alias: Option<PathBuf>,
+        sealed_bwrap: Mutex<SealedBwrap>,
+    }
+
+    /// Register this process's helper paths and retain the opened bundle until
+    /// the first gate-enabled self-helper launch consumes the initializer.
+    pub fn register_self_helper(
+        exe: PathBuf,
+        alias: Option<PathBuf>,
+        seal_bwrap: impl FnMut() -> io::Result<Option<File>> + Send + 'static,
+    ) {
+        let _ = SELF_HELPER.set(SelfHelper {
+            exe,
+            alias,
+            sealed_bwrap: Mutex::new(SealedBwrap::Pending(Box::new(seal_bwrap))),
+        });
+    }
+
+    pub(crate) fn prepare(
+        exe: &Path,
+        exec: &mut crate::SandboxExecRequest,
+        gate_enabled: impl FnOnce() -> bool,
+    ) {
+        let Some(helper) = SELF_HELPER.get() else {
+            return;
+        };
+        if (helper.exe != exe && helper.alias.as_deref() != Some(exe)) || !gate_enabled() {
+            return;
+        }
+        let Some(saved_exe) = helper.exe.to_str() else {
+            return;
+        };
+        exec.native_program = None;
+        exec.command[0] = "/proc/self/exe".into();
+        exec.command
+            .insert(1, format!("--pin-inner-helper-with-fallback={saved_exe}"));
+        let mut bundle = helper
+            .sealed_bwrap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let outcome = match &mut *bundle {
+            SealedBwrap::Pending(seal) => match seal() {
+                Ok(file) => Some(SealedBwrap::Ready(file)),
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => Some(SealedBwrap::Rejected),
+                Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                    Some(SealedBwrap::Unsupported)
+                }
+                Err(_) => None,
+            },
+            SealedBwrap::Ready(_) | SealedBwrap::Rejected | SealedBwrap::Unsupported => None,
+        };
+        if let Some(outcome) = outcome {
+            *bundle = outcome;
+        }
+        match &*bundle {
+            SealedBwrap::Ready(Some(file)) => {
+                let fd = file.as_raw_fd();
+                exec.attached_fds.push(fd);
+                exec.command.insert(2, format!("--bundled-bwrap-fd={fd}"));
+            }
+            SealedBwrap::Unsupported => {
+                exec.command.insert(2, "--allow-unsealed-bwrap".into());
+            }
+            SealedBwrap::Rejected => {
+                exec.command.insert(2, "--bundled-bwrap-rejected".into());
+            }
+            SealedBwrap::Pending(_) | SealedBwrap::Ready(None) => {}
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use pinned::register_self_helper;
 
 /// Managed proxy and socket grants belong to bubblewrap. Legacy Landlock is a compatibility mode.
 enum LinuxSandboxMode<'a> {
@@ -23,7 +122,7 @@ impl<'a> LinuxSandboxMode<'a> {
         use_legacy_landlock: bool,
         managed_network: Option<&'a ManagedNetworkSandboxContext>,
     ) -> Self {
-        if use_legacy_landlock && managed_network.is_none() {
+        if uses_legacy_landlock(use_legacy_landlock, managed_network.is_some()) {
             Self::LegacyLandlock
         } else {
             Self::Bubblewrap { managed_network }
@@ -51,12 +150,18 @@ impl<'a> LinuxSandboxMode<'a> {
     }
 }
 
+// Proxy routing needs bubblewrap's isolated network namespace.
+pub(super) fn uses_legacy_landlock(requested: bool, enforce_managed_network: bool) -> bool {
+    requested && !enforce_managed_network
+}
+
 pub(super) struct Linux<'a> {
     pub(super) pid_namespace: LinuxSandboxPidNamespace,
     pub(super) transparent_tcp: bool,
     pub(super) sandbox_exe: Option<&'a Path>,
     pub(super) use_legacy_landlock: bool,
     pub(super) route: Option<ManagedNetworkSandboxContext>,
+    pub(super) binding: Option<LinuxBinding>,
 }
 
 impl SandboxBackend for Linux<'_> {
@@ -69,19 +174,60 @@ impl SandboxBackend for Linux<'_> {
         let exe = self
             .sandbox_exe
             .ok_or(SandboxTransformError::MissingLinuxSandboxExecutable)?;
+        #[cfg(unix)]
+        let bound_cwd = self
+            .binding
+            .as_mut()
+            .and_then(|binding| binding.command_cwd.take());
+        #[cfg(unix)]
+        let cwd = if let Some(bound) = &bound_cwd {
+            exec.cwd = codex_utils_path_uri::PathUri::from_abs_path(&bound.path);
+            &bound.path
+        } else {
+            cwd
+        };
+        #[cfg(unix)]
+        let encoded = crate::linux_policy::linux_helper_permissions(exec, self.binding.as_ref())
+            .map_err(SandboxTransformError::InvalidPolicy)?;
+        #[cfg(unix)]
+        let (helper_permissions, implicit_tmpdir_root) = (
+            encoded.as_ref().unwrap_or(&exec.permission_profile),
+            self.binding
+                .as_ref()
+                .and_then(|bound| bound.implicit_tmpdir_root.as_deref()),
+        );
+        #[cfg(not(unix))]
+        let (helper_permissions, implicit_tmpdir_root) = {
+            let _ = &self.binding;
+            (&exec.permission_profile, None::<&Path>)
+        };
         let mode = LinuxSandboxMode::resolve(self.use_legacy_landlock, self.route.as_ref());
         #[cfg(target_os = "linux")]
         if crate::bwrap::is_wsl1() {
-            mode.ensure_supported_on_wsl1(&exec.permission_profile)?;
+            mode.ensure_supported_on_wsl1(helper_permissions)?;
         }
+        // Only the outer launcher builds mounts. An older helper can still read the
+        // ordinary profile and enforce the frozen literal paths.
+        let invalid = |err: serde_json::Error| SandboxTransformError::InvalidPolicy(err.into());
+        let profile_json = if let Some(tmpdir) = implicit_tmpdir_root {
+            let mut json = serde_json::to_value(helper_permissions).map_err(invalid)?;
+            json["ambient_tmpdir"] = serde_json::to_value(tmpdir).map_err(invalid)?;
+            json.to_string()
+        } else {
+            serde_json::to_string(helper_permissions).map_err(invalid)?
+        };
         let program = exe.to_string_lossy().into_owned();
         let mut args = create_linux_sandbox_command_args_for_permission_profile(
             std::mem::take(&mut exec.command),
             cwd,
-            &exec.permission_profile,
+            profile_json,
             policy_cwd,
             mode,
         );
+        #[cfg(unix)]
+        if let Some(bound) = bound_cwd {
+            args.insert(0, format!("--expected-cwd-identity={}", bound.identity));
+        }
         // Only the startup opt-in requires a helper that understands PID inheritance.
         if self.pid_namespace == LinuxSandboxPidNamespace::Inherit {
             args.insert(0, "--inherit-pid-namespace".to_owned());
@@ -103,6 +249,10 @@ impl SandboxBackend for Linux<'_> {
             CODEX_LINUX_SANDBOX_ARG0
         };
         exec.arg0 = Some(arg0.to_owned());
+        #[cfg(target_os = "linux")]
+        pinned::prepare(exe, exec, || {
+            codex_statsig::Gate::new("codex_linux_pin_sandbox_helpers").is_enabled()
+        });
         Ok(())
     }
 }
@@ -124,12 +274,10 @@ pub const CODEX_LINUX_SANDBOX_ARG0: &str = "codex-linux-sandbox";
 fn create_linux_sandbox_command_args_for_permission_profile(
     command: Vec<String>,
     command_cwd: &Path,
-    permission_profile: &PermissionProfile,
+    permission_profile_json: String,
     sandbox_policy_cwd: &Path,
     mode: LinuxSandboxMode<'_>,
 ) -> Vec<String> {
-    let permission_profile_json = serde_json::to_string(permission_profile)
-        .unwrap_or_else(|err| panic!("failed to serialize permission profile: {err}"));
     let sandbox_policy_cwd = sandbox_policy_cwd
         .to_str()
         .unwrap_or_else(|| panic!("cwd must be valid UTF-8"))

@@ -9,11 +9,9 @@ use serde_json::Value as JsonValue;
 // image-generation payloads. Keep this response-only so persisted rollout
 // history, model resume history, and other APIs stay unchanged.
 const REDACTED_PAYLOAD: &str = "[redacted]";
-const CHATGPT_REMOTE_CLIENT_NAMES: &[&str] =
-    &["codex_chatgpt_android_remote", "codex_chatgpt_ios_remote"];
 
 pub(super) fn should_redact_thread_resume_payloads(client_name: Option<&str>) -> bool {
-    client_name.is_some_and(|client_name| CHATGPT_REMOTE_CLIENT_NAMES.contains(&client_name))
+    client_name.is_some_and(super::is_chatgpt_mobile_client)
 }
 
 pub(super) fn redact_thread_resume_payloads(turns: &mut [Turn]) {
@@ -122,6 +120,7 @@ mod tests {
                 input_images: Vec::new(),
                 imagegen_request_id: None,
                 generation_id: None,
+                image_metadata: Default::default(),
             }),
         ]);
         thread.turns[0].items[1].started_at_ms = Some(123);
@@ -232,6 +231,7 @@ mod tests {
             section_entered_at: None,
             project_id: None,
             daybreak_enabled: None,
+            daybreak_program_propagation_enrolled: None,
             history_mode: Default::default(),
             model_provider: "mock_provider".to_string(),
             model: None,
@@ -252,6 +252,7 @@ mod tests {
             name: None,
             turns: vec![Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items: items.into_iter().map(ThreadItem::untimed).collect(),
                 items_view: TurnItemsView::Full,

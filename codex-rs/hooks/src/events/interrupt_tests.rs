@@ -105,6 +105,7 @@ fn handler() -> ConfiguredHandler {
         timeout_sec: 600,
         status_message: None,
         on_failure: Default::default(),
+        include_workspace_roots: false,
         additional_context_limit: Default::default(),
         source_path: test_path_buf("/tmp/hooks.json").abs().into(),
         source: codex_protocol::protocol::HookSource::User,
@@ -119,6 +120,7 @@ fn handler() -> ConfiguredHandler {
 
 fn run_result(exit_code: Option<i32>, stdout: &str, stderr: &str) -> HandlerRunResult {
     HandlerRunResult {
+        encrypted_context: Vec::new(),
         structured_content: None,
         context_metadata: codex_protocol::models::ContentItemMetadata::harness(),
         started_at: 1,

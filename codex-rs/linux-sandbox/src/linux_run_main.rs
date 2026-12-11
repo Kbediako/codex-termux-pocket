@@ -8,6 +8,7 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -75,13 +76,17 @@ pub struct LinuxSandboxCommand {
     #[arg(long = "command-cwd", hide = true)]
     pub command_cwd: Option<PathBuf>,
 
+    /// Device and inode of the cwd used to bind a relative TMPDIR.
+    #[arg(long, hide = true, requires = "command_cwd")]
+    pub expected_cwd_identity: Option<String>,
+
     /// Canonical runtime permissions for the command.
     #[arg(
         long = "permission-profile",
         hide = true,
         value_parser = parse_permission_profile
     )]
-    pub permission_profile: Option<PermissionProfile>,
+    permission_profile: Option<LinuxLaunchPermissions>,
 
     /// Request legacy Landlock mode. Bubblewrap is the default.
     #[arg(long = "use-legacy-landlock", hide = true, default_value_t = false)]
@@ -94,6 +99,39 @@ pub struct LinuxSandboxCommand {
     /// and only tighten with seccomp after the filesystem view is established.
     #[arg(long = "apply-seccomp-then-exec", hide = true, default_value_t = false)]
     pub apply_seccomp_then_exec: bool,
+
+    /// Pin the inner helper when possible. The executor supplies its startup path for fallback.
+    #[arg(
+        long,
+        value_name = "PATH",
+        hide = true,
+        conflicts_with = "apply_seccomp_then_exec"
+    )]
+    pin_inner_helper_with_fallback: Option<PathBuf>,
+
+    #[arg(long, hide = true, requires = "pin_inner_helper_with_fallback", value_parser = clap::value_parser!(i32).range(3..))]
+    bundled_bwrap_fd: Option<i32>,
+
+    /// Sealing was unsupported, so the installed bundle may be used.
+    #[arg(
+        long,
+        hide = true,
+        requires = "pin_inner_helper_with_fallback",
+        conflicts_with = "bundled_bwrap_fd"
+    )]
+    allow_unsealed_bwrap: bool,
+
+    /// The retained bundled bwrap failed digest verification.
+    #[arg(
+        long,
+        hide = true,
+        requires = "pin_inner_helper_with_fallback",
+        conflicts_with_all = ["bundled_bwrap_fd", "allow_unsealed_bwrap"]
+    )]
+    bundled_bwrap_rejected: bool,
+
+    #[arg(long, hide = true, requires = "apply_seccomp_then_exec", value_parser = clap::value_parser!(i32).range(3..))]
+    inner_exe_fd: Option<i32>,
 
     /// Effective managed-network policy prepared for this command launch.
     #[arg(
@@ -148,6 +186,7 @@ pub fn run_main() -> ! {
     let LinuxSandboxCommand {
         sandbox_policy_cwd,
         command_cwd,
+        expected_cwd_identity,
         permission_profile,
         mut use_legacy_landlock,
         apply_seccomp_then_exec,
@@ -155,11 +194,38 @@ pub fn run_main() -> ! {
         proxy_route_spec,
         transparent_tcp,
         transparent_tcp_fd,
+        pin_inner_helper_with_fallback,
+        bundled_bwrap_fd,
+        allow_unsealed_bwrap,
+        bundled_bwrap_rejected,
+        inner_exe_fd,
         verify_fd_mounts,
         no_proc,
         inherit_pid_namespace,
         command,
     } = LinuxSandboxCommand::parse();
+    let bundled = bundled_bwrap_fd.map(|fd| {
+        crate::fd_mount::take_attachment(fd)
+            .unwrap_or_else(|err| exit_with_bwrap_build_error(err.into()))
+    });
+    if let Some(fd) = inner_exe_fd {
+        close_fd_or_panic(fd, "close inner sandbox executable");
+    }
+    // Check the directory we actually entered, both on helper startup and
+    // after bubblewrap switches mounts. A rename can keep the inode but
+    // change where ".." leads, while a replacement can keep the same name.
+    if let Some(expected) = &expected_cwd_identity {
+        let actual =
+            fs::metadata(".").unwrap_or_else(|err| exit_with_bwrap_build_error(err.into()));
+        let path =
+            std::env::current_dir().unwrap_or_else(|err| exit_with_bwrap_build_error(err.into()));
+        if Some(path.as_path()) != command_cwd.as_deref()
+            || *expected != format!("{}:{}", actual.dev(), actual.ino())
+        {
+            eprintln!("working directory changed after resolving relative TMPDIR");
+            std::process::exit(1);
+        }
+    }
     let allow_network_for_proxy = managed_network.is_some();
     let routing = if transparent_tcp {
         ProxyRouting::TransparentTcp
@@ -179,6 +245,10 @@ pub fn run_main() -> ! {
     if !apply_seccomp_then_exec && !verify_fd_mounts.is_empty() {
         panic!("--verify-fd-mount is only supported in the inner sandbox stage");
     }
+    let (permission_profile, implicit_tmpdir_root) = permission_profile
+        .map(|launch| (launch.profile, launch.implicit_tmpdir_root))
+        .unzip();
+    let implicit_tmpdir_root = implicit_tmpdir_root.flatten();
     let EffectivePermissions {
         mut permission_profile,
         mut file_system_sandbox_policy,
@@ -221,14 +291,20 @@ pub fn run_main() -> ! {
             panic!("Linux sandbox retained effective or permitted capabilities");
         }
 
-        let socks_bridge = if allow_network_for_proxy {
+        let (socks_bridge, proxy_routing) = if let Some(context) = &managed_network {
             let spec = proxy_route_spec
                 .as_deref()
                 .unwrap_or_else(|| panic!("managed proxy mode requires --proxy-route-spec"));
-            activate_proxy_routes_in_netns(spec)
-                .unwrap_or_else(|err| panic!("error activating Linux proxy routing bridge: {err}"))
+            let socks_bridge = activate_proxy_routes_in_netns(spec, context)
+                .unwrap_or_else(|err| panic!("error activating Linux proxy routing bridge: {err}"));
+            // An older controller can require managed networking without supplying any grants.
+            // Keep that context so seccomp denies network access even under a full-access profile.
+            let use_proxy_seccomp = context.allow_local_binding
+                || !context.loopback_ports.is_empty()
+                || context.dangerously_allow_all_unix_sockets;
+            (socks_bridge, use_proxy_seccomp.then_some(routing))
         } else {
-            None
+            (None, None)
         };
         if let Err(e) = apply_sandbox_policies_to_current_thread(
             &file_system_sandbox_policy,
@@ -236,7 +312,7 @@ pub fn run_main() -> ! {
             &sandbox_policy_cwd,
             /*apply_landlock_fs*/ false,
             managed_network.as_ref(),
-            allow_network_for_proxy.then_some(routing),
+            proxy_routing,
         ) {
             panic!("error applying Linux sandbox restrictions: {e:?}");
         }
@@ -247,10 +323,10 @@ pub fn run_main() -> ! {
             Relay::prepare(transparent_tcp_fd, socks_bridge)
                 .unwrap_or_else(|err| panic!("failed to prepare transparent TCP: {err}"))
         });
-        if transparent_tcp && inherit_pid_namespace {
-            // The relay's open descriptors must be private even when its PID is visible.
+        if inner_exe_fd.is_some() || (transparent_tcp && inherit_pid_namespace) {
+            // Keep the pinned executable and relay descriptors private through /proc/<pid>.
             codex_process_hardening::disable_process_dumping()
-                .unwrap_or_else(|err| panic!("failed to protect transparent TCP processes: {err}"));
+                .unwrap_or_else(|err| panic!("failed to protect the sandbox supervisor: {err}"));
         }
         let supervisor_pid = unsafe { libc::getpid() };
         let signal_mask = ForwardedSignalMask::block();
@@ -358,18 +434,16 @@ pub fn run_main() -> ! {
         // Outer stage: bubblewrap first, then re-enter this binary in the
         // sandboxed environment to apply seccomp. This path never falls back
         // to legacy Landlock on failure.
-        let (proxy_route_spec, proxy_bridges) = if let Some(context) = managed_network.as_ref() {
-            // Older explicit-proxy callers may omit ports. The new transparent
-            // switch always requires the executor's trusted ingress port list.
-            let ports = (transparent_tcp || !context.loopback_ports.is_empty())
-                .then_some(context.loopback_ports.as_slice());
-            let (proxy_route_spec, bridges) = prepare_host_proxy_route_spec(ports, routing)
+        let (proxy_route_spec, proxy_bridges) = if let Some(context) = &managed_network {
+            let (proxy_route_spec, bridges) = prepare_host_proxy_route_spec(context, routing)
                 .unwrap_or_else(|err| panic!("failed to prepare host proxy routing bridge: {err}"));
             (Some(proxy_route_spec), bridges)
         } else {
             (None, Vec::new())
         };
         let options = BwrapOptions {
+            require_command_cwd: expected_cwd_identity.is_some(),
+            implicit_tmpdir_root: implicit_tmpdir_root.as_deref(),
             mount_proc: !no_proc && !inherit_pid_namespace,
             inherit_pid_namespace,
             network_mode: if transparent_tcp {
@@ -399,7 +473,13 @@ pub fn run_main() -> ! {
             crate::wslg::ensure_supported_path(&executable)
                 .unwrap_or_else(|err| exit_with_bwrap_build_error(err));
         }
+        let pin_helper = pin_inner_helper_with_fallback.is_some();
+        let program = pin_inner_helper_with_fallback.unwrap_or_else(|| {
+            std::env::current_exe()
+                .unwrap_or_else(|err| panic!("failed to resolve current executable path: {err}"))
+        });
         let mut inner = build_inner_seccomp_command(InnerSeccompCommandArgs {
+            program: &program,
             sandbox_policy_cwd: &sandbox_policy_cwd,
             command_cwd: command_cwd.as_deref(),
             permission_profile: &permission_profile,
@@ -407,6 +487,9 @@ pub fn run_main() -> ! {
             proxy_route_spec,
             command,
         });
+        if let Some(expected) = expected_cwd_identity {
+            inner.insert(1, format!("--expected-cwd-identity={expected}"));
+        }
         if transparent_tcp && inherit_pid_namespace {
             inner.insert(1, "--inherit-pid-namespace".to_string());
         }
@@ -416,7 +499,13 @@ pub fn run_main() -> ! {
             command_cwd.as_deref(),
             &file_system_sandbox_policy,
             options,
-            inner,
+            InnerLaunch {
+                command: inner,
+                pin_helper,
+                bundled,
+                allow_unsealed_bwrap,
+                bundled_bwrap_rejected,
+            },
             proxy_bridges,
         );
     }
@@ -462,7 +551,15 @@ impl fmt::Display for ResolvePermissionProfileError {
     }
 }
 
-fn parse_permission_profile(value: &str) -> std::result::Result<PermissionProfile, String> {
+#[derive(Clone, Debug, serde::Deserialize)]
+struct LinuxLaunchPermissions {
+    #[serde(default, rename = "ambient_tmpdir")]
+    implicit_tmpdir_root: Option<codex_utils_absolute_path::AbsolutePathBuf>,
+    #[serde(flatten)]
+    profile: PermissionProfile,
+}
+
+fn parse_permission_profile(value: &str) -> std::result::Result<LinuxLaunchPermissions, String> {
     serde_json::from_str(value).map_err(|err| format!("invalid permission profile JSON: {err}"))
 }
 
@@ -500,13 +597,21 @@ fn ensure_legacy_landlock_mode_supports_policy(
     }
 }
 
+struct InnerLaunch {
+    command: Vec<String>,
+    pin_helper: bool,
+    bundled: Option<fs::File>,
+    allow_unsealed_bwrap: bool,
+    bundled_bwrap_rejected: bool,
+}
+
 fn run_bwrap_with_proc_fallback(
     caller_pid: libc::pid_t,
     sandbox_policy_cwd: &Path,
     command_cwd: Option<&Path>,
     file_system_sandbox_policy: &FileSystemSandboxPolicy,
-    mut options: BwrapOptions,
-    inner: Vec<String>,
+    mut options: BwrapOptions<'_>,
+    inner: InnerLaunch,
     proxy_bridges: Vec<HostProxyBridge>,
 ) -> ! {
     let transparent_tcp = options.network_mode == BwrapNetworkMode::PreparedProxy;
@@ -526,6 +631,9 @@ fn run_bwrap_with_proc_fallback(
         file_system_sandbox_policy,
         sandbox_policy_cwd,
         transparent_tcp,
+        inner.bundled,
+        inner.pin_helper && !inner.allow_unsealed_bwrap,
+        inner.bundled_bwrap_rejected,
     );
 
     // Transparent TCP with PID isolation requires a fresh procfs. With PID
@@ -541,22 +649,39 @@ fn run_bwrap_with_proc_fallback(
         options.mount_proc = false;
     }
 
-    let bwrap_args = build_bwrap_argv(
-        inner,
-        file_system_sandbox_policy,
-        sandbox_policy_cwd,
-        command_cwd,
-        options,
-    )
-    .unwrap_or_else(|err| exit_with_bwrap_build_error(err));
-    if !proxy_bridges.is_empty() && bwrap_args.synthetic_mount_targets.is_empty() {
-        // This launcher would otherwise exec bubblewrap directly. Preserve
-        // --die-with-parent now that it stays alive to serve the proxy.
-        kill_on_parent_death(caller_pid);
-    }
-    // Host bridge threads must stay in the host network namespace. Only the
-    // bubblewrap child enters the private namespace and receives its TUN and resolver.
-    let mut bwrap_args = start_bwrap_supervisors(bwrap_args, proxy_bridges);
+    let mut replanned = false;
+    let mut bwrap_args = loop {
+        let bwrap_args = build_bwrap_argv(
+            inner.command.clone(),
+            file_system_sandbox_policy,
+            sandbox_policy_cwd,
+            command_cwd,
+            options,
+        )
+        .unwrap_or_else(|err| exit_with_bwrap_build_error(err));
+        if matches!(
+            options.network_mode,
+            BwrapNetworkMode::ProxyOnly | BwrapNetworkMode::PreparedProxy
+        ) && bwrap_args.synthetic_mount_targets.is_empty()
+        {
+            // The caller can exit during the procfs probe, even when no ports were
+            // granted and there are no bridges to supervise.
+            kill_on_parent_death(caller_pid);
+        }
+        if bwrap_args.synthetic_mount_targets.is_empty() && proxy_bridges.is_empty() {
+            break bwrap_args;
+        }
+        // Register before either fork so markers name the PID the caller will reap.
+        let mask = ForwardedSignalMask::block();
+        match register_synthetic_mount_targets(&bwrap_args.synthetic_mount_targets) {
+            Ok(registrations) => {
+                break start_bwrap_supervisors(bwrap_args, proxy_bridges, registrations, mask);
+            }
+            Err(err) if replanned => exit_with_bwrap_build_error(err),
+            Err(_) => mask.restore(),
+        }
+        replanned = true;
+    };
     if transparent_tcp {
         crate::tcp_net_setup::mount_resolver(
             &mut bwrap_args,
@@ -565,7 +690,12 @@ fn run_bwrap_with_proc_fallback(
         )
         .unwrap_or_else(|err| panic!("failed to prepare transparent TCP namespace: {err}"));
     }
-    apply_inner_command_argv0(&mut bwrap_args.args);
+    let pinned = inner.pin_helper
+        && crate::inner_exe::pin_if_visible(&mut bwrap_args)
+            .unwrap_or_else(|err| exit_with_bwrap_build_error(err.into()));
+    if !pinned {
+        apply_inner_command_argv0(&mut bwrap_args.args);
+    }
     exec_bwrap(bwrap_args.args, bwrap_args.preserved_files, transparent_tcp);
 }
 
@@ -587,7 +717,7 @@ fn build_bwrap_argv(
     file_system_sandbox_policy: &FileSystemSandboxPolicy,
     sandbox_policy_cwd: &Path,
     command_cwd: &Path,
-    options: BwrapOptions,
+    options: BwrapOptions<'_>,
 ) -> CodexResult<crate::bwrap::BwrapArgs> {
     let bwrap_args = create_bwrap_command_args(
         inner,
@@ -601,8 +731,7 @@ fn build_bwrap_argv(
     argv.extend(bwrap_args.args);
     Ok(crate::bwrap::BwrapArgs {
         args: argv,
-        preserved_files: bwrap_args.preserved_files,
-        synthetic_mount_targets: bwrap_args.synthetic_mount_targets,
+        ..bwrap_args
     })
 }
 
@@ -651,13 +780,13 @@ fn current_process_argv0() -> String {
     }
 }
 
-fn preflight_proc_mount_support(options: BwrapOptions) -> CodexResult<bool> {
+fn preflight_proc_mount_support(options: BwrapOptions<'_>) -> CodexResult<bool> {
     let preflight_argv = build_preflight_bwrap_argv(options)?;
     let stderr = run_bwrap_in_child_capture_stderr(preflight_argv);
     Ok(!is_proc_mount_failure(stderr.as_str()))
 }
 
-fn build_preflight_bwrap_argv(options: BwrapOptions) -> CodexResult<crate::bwrap::BwrapArgs> {
+fn build_preflight_bwrap_argv(options: BwrapOptions<'_>) -> CodexResult<crate::bwrap::BwrapArgs> {
     let file_system_sandbox_policy =
         FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry {
             path: FileSystemPath::Special {
@@ -673,7 +802,9 @@ fn build_preflight_bwrap_argv(options: BwrapOptions) -> CodexResult<crate::bwrap
         Path::new("/"),
         Path::new("/"),
         BwrapOptions {
+            implicit_tmpdir_root: None,
             mount_proc: true,
+            require_command_cwd: false,
             // The alias check must see the same WSL masks as the main sandbox.
             ..options
         },
@@ -696,15 +827,9 @@ fn resolve_true_command() -> String {
 fn start_bwrap_supervisors(
     mut bwrap_args: crate::bwrap::BwrapArgs,
     proxy_bridges: Vec<HostProxyBridge>,
+    registrations: Vec<SyntheticMountTargetRegistration>,
+    setup_signal_mask: ForwardedSignalMask,
 ) -> crate::bwrap::BwrapArgs {
-    if bwrap_args.synthetic_mount_targets.is_empty() && proxy_bridges.is_empty() {
-        return bwrap_args;
-    }
-
-    let setup_signal_mask = ForwardedSignalMask::block();
-    // Register before either fork so markers name the PID the caller will reap.
-    let registrations = register_synthetic_mount_targets(&bwrap_args.synthetic_mount_targets);
-
     if !proxy_bridges.is_empty() {
         let child_pid = fork_supervised_child();
         if child_pid > 0 {
@@ -908,12 +1033,22 @@ fn wait_for_child(pid: libc::pid_t) -> (libc::pid_t, libc::c_int) {
 
 fn register_synthetic_mount_targets(
     targets: &[crate::bwrap::SyntheticMountTarget],
-) -> Vec<SyntheticMountTargetRegistration> {
+) -> CodexResult<Vec<SyntheticMountTargetRegistration>> {
     if targets.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     with_synthetic_mount_registry_lock(|| {
-        targets
+        // Cleanup may have unlinked a bind source since planning. Replan before
+        // publishing any markers so the missing path gets a synthetic mask.
+        if targets
+            .iter()
+            .any(crate::bwrap::SyntheticMountTarget::file_bind_changed)
+        {
+            return Err(codex_protocol::error::CodexErr::Fatal(
+                "read-only mount source changed during launch".into(),
+            ));
+        }
+        let registrations = targets
             .iter()
             .map(|target| {
                 let marker_dir = synthetic_mount_marker_dir(target.path());
@@ -954,7 +1089,8 @@ fn register_synthetic_mount_targets(
                     marker_dir,
                 }
             })
-            .collect()
+            .collect();
+        Ok(registrations)
     })
 }
 
@@ -1152,7 +1288,9 @@ pub(crate) fn synthetic_mount_registry_root() -> PathBuf {
     REGISTRY_ROOT
         .get_or_init(|| {
             let effective_uid = unsafe { libc::geteuid() };
-            let temp_dir = std::env::temp_dir();
+            let temp_dir = std::env::var_os("TMPDIR")
+                .filter(|value| !value.is_empty())
+                .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
             let temp_dir = temp_dir.canonicalize().unwrap_or_else(|err| {
                 panic!(
                     "failed to resolve synthetic mount registry temp directory {}: {err}",
@@ -1217,9 +1355,11 @@ fn run_bwrap_in_child_capture_stderr(bwrap_args: crate::bwrap::BwrapArgs) -> Str
         args,
         preserved_files,
         synthetic_mount_targets,
+        ..
     } = bwrap_args;
     let setup_signal_mask = ForwardedSignalMask::block();
-    let synthetic_mount_registrations = register_synthetic_mount_targets(&synthetic_mount_targets);
+    let synthetic_mount_registrations = register_synthetic_mount_targets(&synthetic_mount_targets)
+        .unwrap_or_else(|err| exit_with_bwrap_build_error(err));
 
     let mut pipe_fds = [0; 2];
     let pipe_res = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) };
@@ -1308,6 +1448,7 @@ fn is_proc_mount_failure(stderr: &str) -> bool {
 }
 
 struct InnerSeccompCommandArgs<'a> {
+    program: &'a Path,
     sandbox_policy_cwd: &'a Path,
     command_cwd: Option<&'a Path>,
     permission_profile: &'a PermissionProfile,
@@ -1319,6 +1460,7 @@ struct InnerSeccompCommandArgs<'a> {
 /// Build the inner command that applies seccomp after bubblewrap.
 fn build_inner_seccomp_command(args: InnerSeccompCommandArgs<'_>) -> Vec<String> {
     let InnerSeccompCommandArgs {
+        program,
         sandbox_policy_cwd,
         command_cwd,
         permission_profile,
@@ -1326,17 +1468,13 @@ fn build_inner_seccomp_command(args: InnerSeccompCommandArgs<'_>) -> Vec<String>
         proxy_route_spec,
         command,
     } = args;
-    let current_exe = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(err) => panic!("failed to resolve current executable path: {err}"),
-    };
     let permission_profile_json = match serde_json::to_string(permission_profile) {
         Ok(json) => json,
         Err(err) => panic!("failed to serialize permission profile: {err}"),
     };
 
     let mut inner = vec![
-        current_exe.to_string_lossy().to_string(),
+        program.to_string_lossy().into_owned(),
         "--sandbox-policy-cwd".to_string(),
         sandbox_policy_cwd.to_string_lossy().to_string(),
     ];

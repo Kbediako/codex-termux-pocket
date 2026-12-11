@@ -45,6 +45,7 @@ pub enum SlashCommand {
     Voice,
     Goal,
     Agents,
+    Dot,
     Side,
     Btw,
     Copy,
@@ -144,6 +145,7 @@ impl SlashCommand {
             SlashCommand::Plan => "switch to Plan mode",
             SlashCommand::Voice => "start or stop voice; use /voice settings to choose a voice",
             SlashCommand::Goal => "set or view the goal for a long-running task",
+            SlashCommand::Dot => "open your Dot conversation",
             SlashCommand::Agents => "open the agent command center",
             SlashCommand::MultiAgents => "switch between this session's subagents",
             SlashCommand::Side | SlashCommand::Btw => "start a side conversation",
@@ -208,6 +210,8 @@ impl SlashCommand {
         matches!(
             self,
             SlashCommand::Copy
+                | SlashCommand::Archive
+                | SlashCommand::Dot
                 | SlashCommand::Agents
                 | SlashCommand::Export
                 | SlashCommand::Raw
@@ -230,6 +234,14 @@ impl SlashCommand {
         matches!(self, SlashCommand::Fork | SlashCommand::Review)
     }
 
+    /// Commands the TUI can handle locally while disconnected from its app server.
+    pub(crate) fn available_when_disconnected(self) -> bool {
+        matches!(
+            self,
+            Self::Warnings | Self::Config | Self::Rc | Self::Feedback | Self::Quit | Self::Exit
+        )
+    }
+
     /// Commands that do not require a writable current thread. The server must still be connected.
     pub(crate) fn available_when_thread_unavailable(self) -> bool {
         matches!(
@@ -237,6 +249,7 @@ impl SlashCommand {
             SlashCommand::New
                 | SlashCommand::Clear
                 | SlashCommand::Resume
+                | SlashCommand::Dot
                 | SlashCommand::Agents
                 | SlashCommand::MultiAgents
                 | SlashCommand::Quit
@@ -316,6 +329,7 @@ impl SlashCommand {
             | SlashCommand::Btw => true,
             SlashCommand::Rollout => true,
             SlashCommand::TestApproval => true,
+            SlashCommand::Dot => true,
             SlashCommand::Agents | SlashCommand::MultiAgents => true,
             SlashCommand::Config | SlashCommand::Theme | SlashCommand::Pets => false,
         }

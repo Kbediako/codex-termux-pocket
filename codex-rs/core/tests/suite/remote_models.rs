@@ -330,7 +330,7 @@ async fn disabled_update_plan_preserves_custom_catalog_instructions() -> Result<
         .model_messages
         .as_mut()
         .expect("model prompt templates");
-    messages.instructions_template = Some(INSTRUCTIONS.to_string());
+    messages.instructions_template = Some(INSTRUCTIONS.into());
     let test = test_codex()
         .with_model("gpt-5.5")
         .with_config(move |config| {
@@ -401,7 +401,7 @@ async fn remote_models_get_model_info_uses_longest_matching_prefix() -> Result<(
     let specific = ModelInfo {
         display_name: "GPT 5.3 Codex".to_string(),
         model_messages: Some(ModelMessages {
-            instructions_template: Some("use specific prefix".to_string()),
+            instructions_template: Some("use specific prefix".into()),
             ..Default::default()
         }),
         ..specific
@@ -409,7 +409,7 @@ async fn remote_models_get_model_info_uses_longest_matching_prefix() -> Result<(
     let generic = ModelInfo {
         display_name: "GPT 5.3".to_string(),
         model_messages: Some(ModelMessages {
-            instructions_template: Some("use generic prefix".to_string()),
+            instructions_template: Some("use generic prefix".into()),
             ..Default::default()
         }),
         ..generic
@@ -675,8 +675,8 @@ async fn remote_models_long_model_slug_is_sent_with_supported_reasoning(
     ];
     remote_model.default_reasoning_summary = ReasoningSummary::Detailed;
     remote_model.model_messages = Some(ModelMessages {
-        persistent_instructions: catalog_instructions.map(str::to_string),
-        instructions_template: Some(base_instructions.to_string()),
+        persistent_instructions: catalog_instructions.map(Into::into),
+        instructions_template: Some(base_instructions.into()),
         ..Default::default()
     });
     mount_models_once(
@@ -826,6 +826,7 @@ async fn remote_models_remote_model_uses_unified_exec() -> Result<()> {
         supported_in_api: true,
         input_modalities: default_input_modalities(),
         supports_search_tool: false,
+        deferred_message_user_tools: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -838,6 +839,8 @@ async fn remote_models_remote_model_uses_unified_exec() -> Result<()> {
         multi_agent_version: None,
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
+        code_mode_all_tools_schema: None,
+        compress_skill_paths: None,
         priority: 1,
         additional_speed_tiers: Vec::new(),
         service_tiers: Vec::new(),
@@ -1101,6 +1104,7 @@ async fn remote_models_apply_legacy_instructions(auth: CodexAuth) -> Result<()> 
         supported_in_api: true,
         input_modalities: default_input_modalities(),
         supports_search_tool: false,
+        deferred_message_user_tools: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -1113,6 +1117,8 @@ async fn remote_models_apply_legacy_instructions(auth: CodexAuth) -> Result<()> 
         multi_agent_version: None,
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
+        code_mode_all_tools_schema: None,
+        compress_skill_paths: None,
         priority: 1,
         additional_speed_tiers: Vec::new(),
         service_tiers: Vec::new(),
@@ -1120,7 +1126,7 @@ async fn remote_models_apply_legacy_instructions(auth: CodexAuth) -> Result<()> 
         available_access_programs: None,
         upgrade: None,
         model_messages: Some(ModelMessages {
-            instructions_template: Some(remote_instructions.to_string()),
+            instructions_template: Some(remote_instructions.into()),
             ..Default::default()
         }),
         include_skills_usage_instructions: false,
@@ -1690,6 +1696,7 @@ fn test_remote_model_with_policy(
         supported_in_api: true,
         input_modalities: default_input_modalities(),
         supports_search_tool: false,
+        deferred_message_user_tools: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -1702,6 +1709,8 @@ fn test_remote_model_with_policy(
         multi_agent_version: None,
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
+        code_mode_all_tools_schema: None,
+        compress_skill_paths: None,
         priority,
         additional_speed_tiers: Vec::new(),
         service_tiers: Vec::new(),
@@ -1789,7 +1798,7 @@ async fn model_catalog_url_supplies_conversation_model_and_instructions() -> Res
         .model_messages
         .as_mut()
         .expect("fallback instructions")
-        .instructions_template = Some(instructions.to_string());
+        .instructions_template = Some(instructions.into());
     let catalog = ModelsResponse {
         models: vec![model],
     };

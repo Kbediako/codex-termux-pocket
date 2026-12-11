@@ -1,10 +1,8 @@
 use super::thread_processor::THREAD_ITEMS_MAX_LIMIT;
 use super::thread_processor::thread_turns_page_size;
 use super::*;
-use crate::bespoke_event_handling::complete_command_execution_item;
 use crate::extensions::send_thread_warning;
 use crate::thread_state::ListenerStateCandidate;
-use codex_app_server_protocol::CommandExecutionStatus;
 use codex_app_server_protocol::McpToolCallStatus;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadQueueChangedNotification;
@@ -14,6 +12,7 @@ use codex_extension_api::ThreadIdleCause;
 use codex_protocol::config_types::MultiAgentMode;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
+use codex_thread_store::ThreadHistoryHead;
 use std::borrow::Cow;
 use tokio::task::JoinSet;
 
@@ -206,11 +205,8 @@ pub(super) async fn attach_created_thread_listener(
         !connection_ids.is_empty()
             && listener_task_context
                 .thread_state_manager
-                .thread_state(parent_thread_id)
+                .raw_events_enabled(parent_thread_id)
                 .await
-                .lock()
-                .await
-                .experimental_raw_events
     } else {
         false
     };
@@ -223,7 +219,9 @@ pub(super) async fn attach_created_thread_listener(
             continue;
         }
         if connection_ids.is_empty()
-            && (thread.multi_agent_version() != Some(MultiAgentVersion::V2)
+            && (!thread
+                .multi_agent_version()
+                .is_some_and(MultiAgentVersion::uses_v2_runtime)
                 || config_snapshot.ephemeral)
         {
             return;
@@ -356,7 +354,9 @@ async fn start_listener(
             &environments,
         )
         .await;
-    let is_v2_child = conversation.multi_agent_version() == Some(MultiAgentVersion::V2)
+    let is_v2_child = conversation
+        .multi_agent_version()
+        .is_some_and(MultiAgentVersion::uses_v2_runtime)
         && matches!(config_snapshot.session_source, SessionSource::SubAgent(_));
     let thread_settings_baseline = thread_settings_from_config_snapshot(&config_snapshot).ok();
     let thread_state = Arc::clone(listener_state.state());
@@ -1072,31 +1072,6 @@ async fn handle_thread_listener_command(
         ThreadListenerCommand::EmitThreadGoalSnapshot { state_db } => {
             send_thread_goal_snapshot_notification(outgoing, conversation_id, &state_db).await;
         }
-        ThreadListenerCommand::CompleteLateCommandApproval {
-            turn_id,
-            item_id,
-            completion_item,
-        } => {
-            let subscribers = thread_state_manager
-                .subscribed_connection_ids(conversation_id)
-                .await;
-            let outgoing = ThreadScopedOutgoingMessageSender::new(
-                Arc::clone(outgoing),
-                subscribers,
-                conversation_id,
-            );
-            complete_command_execution_item(
-                &conversation_id,
-                turn_id,
-                item_id,
-                *completion_item,
-                CommandExecutionStatus::Declined,
-                /*completed_at_ms*/ None,
-                &outgoing,
-                thread_state,
-            )
-            .await;
-        }
         ThreadListenerCommand::ResolveServerRequest {
             request_id,
             completion_tx,
@@ -1290,23 +1265,21 @@ async fn handle_pending_thread_resume_request(
         }
     }
 
-    let (turns_backwards_cursor, items_backwards_cursor) = if let Some(thread_store) =
-        pending.resume_cursor_store.as_ref()
-    {
-        match super::thread_processor::ThreadRequestProcessor::paginated_resume_backwards_cursors(
+    let history_head = if let Some(thread_store) = pending.resume_cursor_store.as_ref() {
+        match super::thread_processor::ThreadRequestProcessor::read_history_head(
             thread_store.as_ref(),
             conversation_id,
         )
         .await
         {
-            Ok(cursors) => cursors,
+            Ok(history_head) => history_head,
             Err(error) => {
                 outgoing.send_error(request_id, error).await;
                 return;
             }
         }
     } else {
-        (None, None)
+        ThreadHistoryHead::default()
     };
 
     let config_snapshot = pending.config_snapshot;
@@ -1357,8 +1330,9 @@ async fn handle_pending_thread_resume_request(
         collaboration_mode: Some(collaboration_mode),
         multi_agent_mode: MultiAgentMode::ExplicitRequestOnly,
         initial_turns_page,
-        turns_backwards_cursor,
-        items_backwards_cursor,
+        turns_backwards_cursor: history_head.turns_backwards_cursor,
+        items_backwards_cursor: history_head.items_backwards_cursor,
+        items_revision: history_head.items_revision,
     };
     // Retire the previous replay before the new response can reach this client.
     // The connection retains the receipt for any write already queued.

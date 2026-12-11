@@ -520,6 +520,8 @@ impl codex_extension_api::ThreadLifecycleContributor<codex_core::config::Config>
 enum MailDelivery {
     Native,
     Injected,
+    HostedInjected,
+    Persisted,
 }
 
 #[test_case(false, Some("automation"), None, false, MailDelivery::Native; "live_root")]
@@ -528,7 +530,9 @@ enum MailDelivery {
 #[test_case(true, None, None, false, MailDelivery::Native; "reloaded_unknown")]
 #[test_case(false, Some("automation"), Some("original-parent"), true, MailDelivery::Native; "settings_while_asleep")]
 #[test_case(false, Some("automation"), None, false, MailDelivery::Injected; "injected_live_root")]
+#[test_case(false, Some("automation"), None, false, MailDelivery::HostedInjected; "hosted_injected_live_root")]
 #[test_case(true, Some("automation"), Some("original-parent"), false, MailDelivery::Injected; "injected_reloaded_root")]
+#[test_case(true, Some("automation"), Some("original-parent"), false, MailDelivery::Persisted; "persisted_reloaded_root")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_only_agent_mail_wakes_sleeping_root_with_previous_turn_context(
     reload: bool,
@@ -552,15 +556,20 @@ async fn queue_only_agent_mail_wakes_sleeping_root_with_previous_turn_context(
     let mut extensions =
         codex_extension_api::ExtensionRegistryBuilder::<codex_core::config::Config>::new();
     extensions.thread_lifecycle_contributor(Arc::new(SleepingRootExtension));
+    let hosted = matches!(delivery, MailDelivery::HostedInjected);
+    if hosted {
+        extensions.thread_lifecycle_contributor(Arc::new(super::agent_control::HostRuntime));
+    }
     let mut builder = test_codex()
         .with_model("gpt-5.4")
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(move |config| {
-            if matches!(delivery, MailDelivery::Injected) {
+            if !matches!(delivery, MailDelivery::Native) {
+                config.multi_agent_v2.disable_native_tools = hosted;
                 config
                     .features
                     .enable(Feature::MultiAgentV2)
-                    .expect("enable native mail");
+                    .expect("enable multi-agent V2");
                 config
                     .features
                     .disable(Feature::WakeOnAgentMessages)
@@ -616,25 +625,42 @@ async fn queue_only_agent_mail_wakes_sleeping_root_with_previous_turn_context(
         )
         .await?;
     }
-    if matches!(delivery, MailDelivery::Injected) {
-        test.codex
-            .inject_response_items(vec![
-                InterAgentCommunication::new(
-                    AgentPath::try_from("/root/worker").expect("worker path"),
-                    AgentPath::root(),
-                    Vec::new(),
-                    CHILD_MESSAGE.to_owned(),
-                    /*trigger_turn*/ false,
-                )
-                .to_model_input_item(),
-            ])
-            .await?;
+    if !matches!(delivery, MailDelivery::Native) {
+        let items = vec![
+            InterAgentCommunication::new(
+                AgentPath::try_from("/root/worker").expect("worker path"),
+                AgentPath::root(),
+                Vec::new(),
+                CHILD_MESSAGE.to_owned(),
+                /*trigger_turn*/ false,
+            )
+            .to_model_input_item(),
+        ];
+        match delivery {
+            MailDelivery::Injected | MailDelivery::HostedInjected => {
+                test.codex.inject_response_items(items).await?
+            }
+            MailDelivery::Persisted => {
+                test.codex
+                    .inject_response_items_with_retention(items)
+                    .await?
+            }
+            MailDelivery::Native => unreachable!("native mail is enqueued below"),
+        }
     } else {
         enqueue_queue_only_agent_mail(&test.codex, CHILD_MESSAGE).await;
     }
     wait_for_turn_complete(&test.codex).await;
 
     let captured = requests.requests();
+    assert_eq!(
+        captured
+            .last()
+            .expect("wake request")
+            .inputs_of_type("agent_message")
+            .len(),
+        1
+    );
     let metadata = captured
         .iter()
         .skip(1)
@@ -853,6 +879,7 @@ async fn plugin_wait_wakes_on_turn_input(
                 name: "plugin_wait".to_string(),
                 description: "Wait for worker results or new input.".to_string(),
                 input_schema: json!({"type": "object", "properties": {}}),
+                output_schema: None,
                 defer_loading: false,
             })],
             ..StartThreadOptions::new(test.config.clone())
@@ -1216,7 +1243,10 @@ async fn any_new_input_interrupts_sleep(input: WaitInput) {
         .lines()
         .filter_map(|line| codex_rollout::parse_rollout_line(line).ok())
         .filter_map(|line| match line.item {
-            RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => match event.item {
+            RolloutItem::EventMsg {
+                event: EventMsg::ItemCompleted(event),
+                ..
+            } => match event.item {
                 TurnItem::Extension(ExtensionItem::Sleep(item)) => Some(item),
                 _ => None,
             },
@@ -1988,6 +2018,7 @@ async fn steers_during_tool_drain_preserve_tool_output_and_each_input() {
                 name: "held_tool".to_string(),
                 description: "A tool held by the test until both steers are queued.".to_string(),
                 input_schema: json!({"type": "object", "properties": {}}),
+                output_schema: None,
                 defer_loading: false,
             })],
             ..StartThreadOptions::new(test.config.clone())
@@ -2112,6 +2143,7 @@ async fn steers_yield_exec_and_wait_without_stopping_the_cell(instant_interrupt:
                 name: "held_tool".into(),
                 description: "A tool held until the test responds.".into(),
                 input_schema: json!({"type": "object", "properties": {}}),
+                output_schema: None,
                 defer_loading: false,
             })],
             ..StartThreadOptions::new(test.config.clone())
@@ -2291,8 +2323,6 @@ async fn steer_during_compaction_is_sent_after_compaction() {
             ),
         ],
         response_completed_chunks("resp-follow-up"),
-        response_completed_chunks("resp-extra-compaction"),
-        response_completed_chunks("resp-steered"),
     ])
     .await;
     let test = test_codex()
@@ -2332,19 +2362,15 @@ async fn steer_during_compaction_is_sent_after_compaction() {
     .expect("turn should complete after the steer");
 
     let requests = server.requests().await;
-    let steer_counts = requests
-        .iter()
-        .skip(2)
-        .map(|request| {
-            let body: Value = from_slice(request).expect("parse follow-up request");
-            message_input_texts(&body, "user")
-                .into_iter()
-                .filter(|text| text == "old steer")
-                .count()
-        })
-        .collect::<Vec<_>>();
-    assert!(steer_counts.contains(&1), "steer counts: {steer_counts:?}");
-    assert!(steer_counts.iter().all(|count| *count <= 1));
+    assert_eq!(requests.len(), 3);
+    let body: Value = from_slice(&requests[2]).expect("parse first post-compaction request");
+    assert_eq!(
+        message_input_texts(&body, "user")
+            .into_iter()
+            .filter(|text| text == "old steer")
+            .count(),
+        1
+    );
 
     codex
         .shutdown_and_wait()
@@ -2416,6 +2442,7 @@ async fn input_preempts_response_and_yields_running_code_mode_call() {
                 name: "held_tool".into(),
                 description: "A tool held until the test responds.".into(),
                 input_schema: json!({"type": "object", "properties": {}}),
+                output_schema: None,
                 defer_loading: false,
             })],
             ..StartThreadOptions::new(test.config.clone())
@@ -2600,6 +2627,13 @@ async fn interrupt_if_no_pending_input_checks_turn_and_queue(
     let test = test_codex()
         .with_model("gpt-5.4")
         .with_config(move |config| {
+            // Keep the steer queued behind the gated response until the interrupt checks it.
+            if matches!(case, ConditionalInterruptCase::PendingUserInput) {
+                config
+                    .features
+                    .disable(Feature::InstantInterrupt)
+                    .expect("disable instant interruption for queued user input");
+            }
             config.model_provider.base_url = Some(base_url);
             let _ = config.features.disable(Feature::EnableRequestCompression);
         })

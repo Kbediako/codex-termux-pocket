@@ -50,6 +50,8 @@ mod list;
 mod read;
 mod schema;
 
+pub(crate) use list::listed_name;
+
 const SKILLS_NAMESPACE: &str = "skills";
 const MAX_HANDLE_BYTES: usize = 2_048;
 const MAX_SKILL_RESPONSE_BYTES: usize = 512 * 1024;
@@ -59,7 +61,7 @@ pub(crate) fn skill_tools(
     session_store: &ExtensionData,
     thread_store: &ExtensionData,
     step_store: &ExtensionData,
-) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
+) -> Vec<Arc<dyn ToolExecutor>> {
     let Some(thread_state) = thread_store.get::<SkillsThreadState>() else {
         return Vec::new();
     };
@@ -84,7 +86,7 @@ pub(crate) fn skill_tools(
         analytics,
         step_state,
     };
-    let mut tools: Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> = vec![
+    let mut tools: Vec<Arc<dyn ToolExecutor>> = vec![
         Arc::new(list::ListTool {
             context: context.clone(),
         }),
@@ -257,7 +259,7 @@ impl SkillToolContext {
             .entries
             .iter()
             .filter(|entry| entry.is_model_visible())
-            .filter(|entry| entry.name == locator || list::listed_name(&entry.name) == locator)
+            .filter(|entry| entry.name == locator || listed_name(&entry.name) == locator)
             .filter_map(|entry| {
                 entry.source_locations().find_map(|source| {
                     SkillToolAuthority::from_authority(&source.authority)?;

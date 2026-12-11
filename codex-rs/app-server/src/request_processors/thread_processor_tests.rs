@@ -2,6 +2,14 @@ use codex_app_server_protocol::JSONRPCErrorError;
 use codex_thread_store::ThreadStoreError;
 use pretty_assertions::assert_eq;
 
+impl super::ThreadRequestProcessor {
+    pub(crate) async fn block_connection_registration(&self) -> impl Drop + '_ {
+        self.thread_state_manager
+            .block_connection_registration()
+            .await
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn thread_cwd_rejects_invalid_utf8() {
@@ -354,6 +362,7 @@ mod thread_processor_behavior_tests {
             name: name.into(),
             description: "test".to_string(),
             input_schema,
+            output_schema: None,
             defer_loading,
         };
         match namespace {
@@ -462,6 +471,7 @@ mod thread_processor_behavior_tests {
                 "properties": {},
                 "additionalProperties": false
             }),
+            output_schema: None,
             defer_loading: true,
         };
         let tools = vec![DynamicToolSpec::Namespace(
@@ -493,6 +503,7 @@ mod thread_processor_behavior_tests {
         ))];
         let active_turn = Turn {
             id: "live-turn".to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             items: vec![ThreadItem::untimed(ThreadItemPayload::UserMessage {
                 id: "live-user-message".to_string(),
@@ -654,7 +665,7 @@ mod thread_processor_behavior_tests {
     }
 
     #[test]
-    fn summary_from_stored_thread_preserves_millisecond_precision() {
+    fn stored_thread_conversions_preserve_timestamps_and_agent_metadata() {
         let created_at =
             DateTime::parse_from_rfc3339("2025-01-02T03:04:05.678Z").expect("valid timestamp");
         let updated_at =
@@ -687,11 +698,17 @@ mod thread_processor_behavior_tests {
             daybreak_enabled: None,
             cwd: PathBuf::from("/tmp"),
             cli_version: "0.0.0".to_string(),
-            source: SessionSource::Cli,
+            source: SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id: ThreadId::new(),
+                depth: 1,
+                agent_path: None,
+                agent_nickname: None,
+                agent_role: None,
+            }),
             history_mode: Default::default(),
-            thread_source: Some(codex_protocol::protocol::ThreadSource::User),
-            agent_nickname: None,
-            agent_role: None,
+            thread_source: Some(codex_protocol::protocol::ThreadSource::Subagent),
+            agent_nickname: Some("atlas".to_string()),
+            agent_role: Some("explorer".to_string()),
             agent_path: None,
             git_info: None,
             approval_mode: AskForApproval::OnRequest,
@@ -701,7 +718,25 @@ mod thread_processor_behavior_tests {
             history: None,
         };
 
+        let fallback_cwd = AbsolutePathBuf::current_dir().expect("current directory");
+        let (thread, _) =
+            thread_from_stored_thread(stored_thread.clone(), "fallback", &fallback_cwd)
+                .expect("stored thread should convert");
         let summary = summary_from_stored_thread(stored_thread, "fallback");
+        assert_eq!(
+            (
+                thread.agent_nickname.as_deref(),
+                thread.agent_role.as_deref()
+            ),
+            (Some("atlas"), Some("explorer")),
+        );
+        assert_eq!(
+            (
+                summary.source.get_nickname(),
+                summary.source.get_agent_role()
+            ),
+            (Some("atlas".to_string()), Some("explorer".to_string())),
+        );
 
         assert_eq!(
             summary.timestamp.as_deref(),
@@ -801,6 +836,7 @@ mod thread_processor_behavior_tests {
             name: "session".to_string(),
             base_url: Some("http://127.0.0.1:8061/api/codex".to_string()),
             model_catalog_url: None,
+            usage_url: None,
             env_key: None,
             env_key_instructions: None,
             experimental_bearer_token: None,
@@ -872,6 +908,7 @@ mod thread_processor_behavior_tests {
     fn collect_resume_override_mismatches_includes_service_tier() {
         let cwd = test_path_buf("/tmp").abs();
         let request = ThreadResumeParams {
+            use_search_mcp: None,
             thread_id: "thread-1".to_string(),
             history: None,
             path: None,
@@ -953,22 +990,6 @@ mod thread_processor_behavior_tests {
         metadata.model = model.map(ToString::to_string);
         metadata.reasoning_effort = reasoning_effort;
         Ok(metadata)
-    }
-
-    #[test]
-    fn summary_from_thread_metadata_formats_protocol_timestamps_as_seconds() -> Result<()> {
-        let mut metadata =
-            test_thread_metadata(/*model*/ None, /*reasoning_effort*/ None)?;
-        metadata.created_at =
-            DateTime::parse_from_rfc3339("2025-09-05T16:53:11.123Z")?.with_timezone(&Utc);
-        metadata.updated_at =
-            DateTime::parse_from_rfc3339("2025-09-05T16:53:12.456Z")?.with_timezone(&Utc);
-
-        let summary = summary_from_thread_metadata(&metadata);
-
-        assert_eq!(summary.timestamp, Some("2025-09-05T16:53:11Z".to_string()));
-        assert_eq!(summary.updated_at, Some("2025-09-05T16:53:12Z".to_string()));
-        Ok(())
     }
 
     #[test]
@@ -1142,116 +1163,6 @@ mod thread_processor_behavior_tests {
             Some("mock_provider".to_string())
         );
         assert_eq!(request_overrides, None);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn read_summary_from_rollout_returns_empty_preview_when_no_user_message() -> Result<()> {
-        use codex_protocol::protocol::SessionMetaLine;
-        use codex_rollout::RolloutItem;
-        use codex_rollout::RolloutLine;
-        use std::fs;
-        use std::fs::FileTimes;
-
-        let temp_dir = TempDir::new()?;
-        let path = temp_dir.path().join("rollout.jsonl");
-
-        let conversation_id = ThreadId::from_string("bfd12a78-5900-467b-9bc5-d3d35df08191")?;
-        let timestamp = "2025-09-05T16:53:11.850Z".to_string();
-
-        let session_meta = SessionMeta {
-            session_id: conversation_id.into(),
-            id: conversation_id,
-            timestamp: timestamp.clone(),
-            model_provider: None,
-            ..SessionMeta::default()
-        };
-
-        let line = RolloutLine {
-            timestamp: timestamp.clone(),
-            ordinal: None,
-            item: RolloutItem::SessionMeta(Box::new(SessionMetaLine {
-                meta: session_meta.clone(),
-                git: None,
-            })),
-        };
-
-        fs::write(&path, format!("{}\n", serde_json::to_string(&line)?))?;
-        let parsed = chrono::DateTime::parse_from_rfc3339(&timestamp)?.with_timezone(&Utc);
-        let times = FileTimes::new().set_modified(parsed.into());
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)?
-            .set_times(times)?;
-
-        let summary = read_summary_from_rollout(path.as_path(), "fallback").await?;
-
-        let expected = ConversationSummary {
-            conversation_id,
-            timestamp: Some(timestamp.clone()),
-            updated_at: Some(timestamp),
-            path: path.clone(),
-            preview: String::new(),
-            model_provider: "fallback".to_string(),
-            cwd: PathBuf::new(),
-            cli_version: String::new(),
-            source: SessionSource::VSCode,
-            git_info: None,
-        };
-
-        assert_eq!(summary, expected);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn read_summary_from_rollout_preserves_agent_nickname() -> Result<()> {
-        use codex_protocol::protocol::SessionMetaLine;
-        use codex_rollout::RolloutItem;
-        use codex_rollout::RolloutLine;
-        use std::fs;
-
-        let temp_dir = TempDir::new()?;
-        let path = temp_dir.path().join("rollout.jsonl");
-
-        let conversation_id = ThreadId::from_string("bfd12a78-5900-467b-9bc5-d3d35df08191")?;
-        let parent_thread_id = ThreadId::from_string("ad7f0408-99b8-4f6e-a46f-bd0eec433370")?;
-        let timestamp = "2025-09-05T16:53:11.850Z".to_string();
-
-        let session_meta = SessionMeta {
-            session_id: parent_thread_id.into(),
-            id: conversation_id,
-            timestamp: timestamp.clone(),
-            source: SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                parent_thread_id,
-                depth: 1,
-                agent_path: None,
-                agent_nickname: None,
-                agent_role: None,
-            }),
-            thread_source: Some(codex_protocol::protocol::ThreadSource::Subagent),
-            agent_nickname: Some("atlas".to_string()),
-            agent_role: Some("explorer".to_string()),
-            model_provider: Some("test-provider".to_string()),
-            ..SessionMeta::default()
-        };
-
-        let line = RolloutLine {
-            timestamp,
-            ordinal: None,
-            item: RolloutItem::SessionMeta(Box::new(SessionMetaLine {
-                meta: session_meta,
-                git: None,
-            })),
-        };
-        fs::write(&path, format!("{}\n", serde_json::to_string(&line)?))?;
-
-        let summary = read_summary_from_rollout(path.as_path(), "fallback").await?;
-        let fallback_cwd = AbsolutePathBuf::from_absolute_path("/")?;
-        let thread = summary_to_thread(summary, &fallback_cwd);
-
-        assert_eq!(thread.agent_nickname, Some("atlas".to_string()));
-        assert_eq!(thread.agent_role, Some("explorer".to_string()));
-        assert_eq!(thread.thread_source, None);
         Ok(())
     }
 
@@ -1572,45 +1483,6 @@ mod thread_processor_behavior_tests {
         Ok(())
     }
 
-    #[test]
-    fn summary_from_state_db_metadata_preserves_agent_nickname() -> Result<()> {
-        let conversation_id = ThreadId::from_string("bfd12a78-5900-467b-9bc5-d3d35df08191")?;
-        let source =
-            serde_json::to_string(&SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                parent_thread_id: ThreadId::from_string("ad7f0408-99b8-4f6e-a46f-bd0eec433370")?,
-                depth: 1,
-                agent_path: None,
-                agent_nickname: None,
-                agent_role: None,
-            }))?;
-
-        let summary = summary_from_state_db_metadata(
-            conversation_id,
-            PathBuf::from("/tmp/rollout.jsonl"),
-            Some("hi".to_string()),
-            /*preview*/ None,
-            "2025-09-05T16:53:11Z".to_string(),
-            "2025-09-05T16:53:12Z".to_string(),
-            "test-provider".to_string(),
-            PathBuf::from("/"),
-            "0.0.0".to_string(),
-            source,
-            Some(codex_protocol::protocol::ThreadSource::Subagent),
-            Some("atlas".to_string()),
-            Some("explorer".to_string()),
-            /*git_sha*/ None,
-            /*git_branch*/ None,
-            /*git_origin_url*/ None,
-        );
-
-        let fallback_cwd = AbsolutePathBuf::from_absolute_path("/")?;
-        let thread = summary_to_thread(summary, &fallback_cwd);
-
-        assert_eq!(thread.agent_nickname, Some("atlas".to_string()));
-        assert_eq!(thread.agent_role, Some("explorer".to_string()));
-        Ok(())
-    }
-
     #[tokio::test]
     async fn removing_thread_state_clears_listener_and_active_turn_history() -> Result<()> {
         let manager = ThreadStateManager::new();
@@ -1636,6 +1508,7 @@ mod thread_processor_behavior_tests {
                 &EventMsg::TurnStarted(codex_protocol::protocol::TurnStartedEvent {
                     turn_attribution: None,
                     turn_id: "turn-1".to_string(),
+                    client_turn_id: None,
                     root_turn_id: None,
                     trace_id: None,
                     started_at: None,
@@ -1873,4 +1746,19 @@ mod thread_processor_behavior_tests {
         );
         Ok(())
     }
+}
+
+#[test]
+fn preview_from_rollout_items_prefers_plain_user_messages() {
+    use codex_protocol::protocol::USER_MESSAGE_BEGIN;
+    use codex_rollout::RolloutItem;
+    use core_test_support::responses::user_message_item;
+
+    let items = [
+        "# AGENTS.md instructions for project\n\n<INSTRUCTIONS>\n<AGENTS.md contents>\n</INSTRUCTIONS>",
+        &format!("<prior context> {USER_MESSAGE_BEGIN}Count to 5"),
+    ]
+    .map(|text| RolloutItem::ResponseItem(user_message_item(text).into()));
+
+    assert_eq!(super::preview_from_rollout_items(&items), "Count to 5");
 }

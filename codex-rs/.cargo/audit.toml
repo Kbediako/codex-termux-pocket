@@ -1,6 +1,7 @@
 [advisories]
 # Reviewed 2026-07-02. Keep this list in sync with ../deny.toml.
 ignore = [
+    "RUSTSEC-2026-0620", # Temporary owner-approved exception tracked in #209; 4.1.3 only selects the affected backend on nightly x86-64. Remove when all consumers use >=5.1.0.
     "RUSTSEC-2026-0543", # Temporary owner-approved exception tracked in #198; remove after Codex and SQLx are off Chrono.
     "RUSTSEC-2026-0387", # Temporary timing-leak risk exception tracked in issue #175; crypto-bigint 0.5.5 via elliptic-curve 0.13.8 has no patched compatible release; remove after all paths migrate to a patched version
     "RUSTSEC-2024-0388", # derivative 2.2.0 via starlark/starlark_syntax; upstream crate is unmaintained

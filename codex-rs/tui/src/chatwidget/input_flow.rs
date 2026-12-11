@@ -18,11 +18,92 @@ impl ChatWidget {
         self.bottom_pane.set_parent_owned_thread();
     }
 
+    pub(super) fn cloud_input_waiting(&self) -> bool {
+        self.thread_stream_disconnected
+            || (self.has_queued_follow_up_messages()
+                && matches!(
+                    self.pending_cloud_status,
+                    Some(PendingCloudStatus::CheckingIdle(..))
+                ))
+    }
+
     pub(super) fn handle_composer_input_result(
         &mut self,
         input_result: InputResult,
         had_modal_or_popup: bool,
     ) {
+        if let Some(room) = &self.dot_room {
+            let (text, text_elements) = match input_result {
+                InputResult::Submitted {
+                    text,
+                    text_elements,
+                } => (text, text_elements),
+                InputResult::Queued {
+                    text,
+                    text_elements,
+                    pending_pastes,
+                    ..
+                } => crate::bottom_pane::ChatComposer::expand_pending_pastes(
+                    &text,
+                    text_elements,
+                    &pending_pastes,
+                ),
+                InputResult::Command(
+                    cmd @ (SlashCommand::Dot
+                    | SlashCommand::Agents
+                    | SlashCommand::Quit
+                    | SlashCommand::Exit),
+                ) => {
+                    self.handle_slash_command_dispatch(cmd);
+                    return;
+                }
+                InputResult::None => return,
+                _ => {
+                    self.add_info_message(
+                        "Return to your coding thread to use this command.".into(),
+                        /*hint*/ None,
+                    );
+                    return;
+                }
+            };
+            let room = room.clone();
+            let message = self.user_message_from_submission(text, text_elements);
+            let problem = if !message.remote_image_urls.is_empty() {
+                Some("Attach this image from a local file to send it to your Dot.")
+            } else if message.local_images.len() > crate::dot::transport::MAX_IMAGES {
+                Some("Send up to 10 images in one Dot message.")
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                self.restore_user_message_to_composer(message);
+                self.add_info_message(problem.into(), /*hint*/ None);
+            } else if !message.text.trim().is_empty() || !message.local_images.is_empty() {
+                self.app_event_tx.send(AppEvent::FollowTranscript);
+                let retry = self.dot_retry_draft.take().filter(|draft| {
+                    message.local_images == draft.local_images
+                        && draft.text == message.text
+                        && draft.reply_id.as_ref()
+                            == self.dot_reply.as_ref().map(|reply| &reply.message_id)
+                });
+                self.app_event_tx
+                    .send(AppEvent::Dot(crate::dot::Event::Send {
+                        room,
+                        draft: Box::new(message),
+                        reply_to: self.dot_reply.take(),
+                        retry,
+                    }));
+            }
+            return;
+        }
+        if matches!(
+            input_result,
+            InputResult::Command(_)
+                | InputResult::ServiceTierCommand(_)
+                | InputResult::CommandWithArgs(..)
+        ) {
+            self.dismiss_getting_started();
+        }
         let follow_transcript = match &input_result {
             // Opening settings is not a request to leave the current reading anchor.
             // Inline commands still follow so their output (including usage errors) is visible.
@@ -33,6 +114,7 @@ impl ChatWidget {
                 | SlashCommand::Memories
                 | SlashCommand::Config
                 | SlashCommand::Title
+                | SlashCommand::Status
                 | SlashCommand::Statusline
                 | SlashCommand::Theme,
             ) => false,
@@ -60,7 +142,7 @@ impl ChatWidget {
                     return;
                 }
                 self.app_event_tx.send(AppEvent::FollowTranscript);
-                let should_submit_now = !self.thread_stream_disconnected
+                let should_submit_now = !self.cloud_input_waiting()
                     && self.is_session_configured()
                     && !self.is_plan_streaming_in_tui()
                     && !self.input_queue.submissions_paused()
@@ -182,13 +264,13 @@ impl ChatWidget {
         if self.has_misalignment_policy_violation() {
             return false;
         }
-        let should_run_now = !self.thread_stream_disconnected
+        let should_run_now = !self.cloud_input_waiting()
             && self.is_session_configured()
             && !self.is_user_turn_pending_or_running()
             && !self.input_queue.submissions_paused()
             && !self.input_queue.rate_limit_recovery_pending;
         if action != QueuedInputAction::ParseSlash {
-            self.empty_state_animation.borrow_mut().dismiss();
+            self.dismiss_empty_state();
         }
         if !should_run_now || action != QueuedInputAction::Plain {
             let queued_slash_prompt = action == QueuedInputAction::ParseSlash
@@ -216,13 +298,25 @@ impl ChatWidget {
                 && (action == QueuedInputAction::Literal
                     || action == QueuedInputAction::Plain && !user_message.text.starts_with('!')
                     || queued_slash_prompt);
+            // A restored turn's interrupt can arrive through history. Keep a live
+            // follow-up tied to that turn, leaving outage input for the next one.
+            let delivery = if !self.thread_stream_disconnected
+                && !self.input_queue.submit_pending_steers_after_interrupt
+                && source == UserMessageSource::Prompt
+                && let Some(PendingCloudStatus::CheckingIdle(id, _)) = &self.pending_cloud_status
+                && self.last_turn_id() == Some(id.as_str())
+            {
+                MessageDelivery::RestoreIfInterrupted(vec![id.as_str().into()])
+            } else {
+                MessageDelivery::Unsent
+            };
             self.input_queue
                 .queued_user_messages
                 .push_back(QueuedUserMessage {
                     user_message,
                     prepared_images: None,
                     action,
-                    delivery: MessageDelivery::Unsent,
+                    delivery,
                     pending_pastes,
                     source,
                 });
@@ -250,13 +344,19 @@ impl ChatWidget {
 
     /// If idle and there are queued inputs, submit exactly one to start the next turn.
     pub(crate) fn maybe_send_next_queued_input(&mut self) -> bool {
+        if !self.app_event_tx.view_focused() {
+            return false;
+        }
         if self.thread_stream_disconnected
+            || self.pending_cloud_status.is_some()
             || !self.is_session_configured()
             || self.fork_in_progress
             || self.has_misalignment_policy_violation()
             || self.input_queue.submissions_paused()
+            || self.daybreak_refresh_pending
             || self.input_queue.rate_limit_recovery_pending
             || self.input_queue.recovered_queue
+            || self.input_queue.recovered_answers
             || self.input_queue.has_unconfirmed_messages()
         {
             return false;
@@ -273,6 +373,33 @@ impl ChatWidget {
             else {
                 break;
             };
+            if let MessageDelivery::AwaitingAttachment(op) = &queued_message.delivery {
+                // The prompt already has a transcript cell and a recall entry.
+                let AppCommand::UserTurn {
+                    client_user_message_id,
+                    ..
+                } = op.as_ref()
+                else {
+                    unreachable!("only a startup user turn waits for an attachment");
+                };
+                if !self.submit_op((**op).clone()) {
+                    self.input_queue
+                        .queued_user_messages
+                        .push_front(queued_message);
+                    self.input_queue
+                        .queued_user_message_history_records
+                        .push_front(history_record);
+                    return false;
+                }
+                self.input_queue.pending_user_message_client_id =
+                    Some(client_user_message_id.clone());
+                self.input_queue.pending_user_message_history_record = Some(history_record);
+                self.input_queue.user_turn_pending_start = true;
+                self.safety_buffering_source = queued_message.source;
+                self.safety_buffering_prompt = Some(queued_message.into_user_message());
+                submitted_follow_up = true;
+                break;
+            }
             queued_message.source = match queued_message.source {
                 UserMessageSource::DirectEnter => UserMessageSource::Prompt,
                 source => source,
@@ -338,6 +465,7 @@ impl ChatWidget {
                     break;
                 }
                 QueuedInputAction::ParseSlash => {
+                    self.dismiss_getting_started();
                     let drain = self.submit_queued_slash_prompt(queued_message);
                     if drain == QueueDrain::Stop {
                         submitted_follow_up = self.is_user_turn_pending_or_running();
@@ -377,6 +505,9 @@ impl ChatWidget {
 
     /// Rebuild and update the bottom-pane pending-input preview.
     pub(super) fn refresh_pending_input_preview(&mut self) {
+        if self.input_queue.recovered_answers && !self.has_queued_question_answer() {
+            self.input_queue.recovered_answers = false;
+        }
         let has_queued = self.has_queued_follow_up_messages();
         if let Some(questions) = &mut self.bottom_pane.questions {
             questions.has_queued_messages = has_queued;

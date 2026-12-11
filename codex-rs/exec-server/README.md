@@ -205,7 +205,10 @@ Each connection follows this sequence:
 4. Call process or filesystem RPCs.
 
 Requests run sequentially by default. Pass `--concurrent-requests <COUNT>` to
-enable concurrent processing.
+enable concurrent processing. On each connection, filesystem mutations run in
+arrival order, including `fs/open` in `replace` mode and individual `fs/writeBlock`
+requests. Reads and `fs/close` can still run concurrently. Wait for a write to
+finish before reading back its contents.
 
 If the server receives any notification other than `initialized`, it replies
 with an error using request id `-1`.
@@ -376,7 +379,11 @@ Behavior notes:
 
 ### `process/terminate`
 
-Terminates a running managed process.
+Terminates a running managed process immediately by default. On Unix, set
+`graceful` to `true` to send the process group `SIGTERM` and give it 50 ms to
+clean up before sending `SIGKILL`. The server can handle other requests during
+that wait, even with sequential dispatch. It replies after the final kill
+attempt. Older servers ignore `graceful` and terminate immediately.
 
 Request params:
 
@@ -470,6 +477,7 @@ callers must convert them to `file:` URIs before sending requests:
   reads also back `ExecutorFileSystem::read_file_stream`)
 - `fs/writeFile`
 - `fs/createDirectory`
+- `fs/getMetadataBatch` (requires `fsMetadataBatch`, returns metadata or an error for each input path in the same order)
 - `fs/getMetadata`
 - `fs/canonicalize`
 - `fs/readDirectory`
@@ -479,6 +487,9 @@ callers must convert them to `file:` URIs before sending requests:
 `fs/open.mode` is `read` (default) or `replace` (create or truncate for writing).
 Writable handles require `fileWriteStreaming`; `fs/writeBlock` writes a nonempty
 base64 `chunk` of up to 1 MiB at an explicit `offset`.
+
+`fs/writeFile` requires a regular file. On Unix, `fs/copy` checks for an
+existing FIFO destination before starting a file copy.
 
 Path-based filesystem requests accept an optional `sandbox` object. When `sandbox`
 contains a `ReadOnly` or `WorkspaceWrite` policy, the operation runs in a

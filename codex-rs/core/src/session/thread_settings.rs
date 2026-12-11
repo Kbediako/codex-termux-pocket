@@ -19,6 +19,7 @@ use codex_protocol::protocol::ThreadSettingsSnapshot;
 use codex_thread_store::ThreadStoreError;
 use codex_thread_store::ThreadStoreResult;
 use std::sync::Arc;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::SemaphorePermit;
 
 impl Session {
@@ -81,6 +82,8 @@ pub(super) async fn update(
     reply_requested: bool,
 ) -> ConstraintResult<SessionSettingsCommit> {
     let mut updates = prepare_update(overrides, &session.services.selected_capability_roots);
+    updates.persist_effort = updates.step_settings.effort.is_some()
+        || updates.step_settings.collaboration_mode.is_some();
     updates.host_acceptance_in_reply = reply_requested;
     let commit = session.update_settings(updates).await?;
     let active_turn = session.active_turn.lock().await;
@@ -148,11 +151,19 @@ pub(super) fn prepare_update(
     }
 }
 
-/// Acquires the shared permit before capturing or changing persistent settings.
+/// Orders checkpoint publication with settings and history writes that must survive replay.
 pub(super) async fn acquire_persistence_lock(session: &Session) -> SemaphorePermit<'_> {
     session
         .thread_settings_persistence
         .acquire()
+        .await
+        .unwrap_or_else(|_| unreachable!("thread settings persistence semaphore is never closed"))
+}
+
+/// Keep checkpoint ordering when a history write outlives its caller.
+pub(super) async fn acquire_owned_persistence_lock(session: &Session) -> OwnedSemaphorePermit {
+    Arc::clone(&session.thread_settings_persistence)
+        .acquire_owned()
         .await
         .unwrap_or_else(|_| unreachable!("thread settings persistence semaphore is never closed"))
 }

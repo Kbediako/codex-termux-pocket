@@ -17,6 +17,7 @@ use codex_login::LoginOnboardingEntrypoint;
 use codex_login::login_with_bedrock_access_keys;
 use codex_mcp::ema_auth_scope;
 use codex_model_provider::is_supported_amazon_bedrock_region;
+use codex_model_provider::provider_uses_first_party_auth_path;
 use codex_otel::auth_storage::AuthStorageOriginator;
 use codex_rmcp_client::EnterpriseOAuthCredentialGuard;
 
@@ -28,6 +29,8 @@ mod gateway_oauth;
 mod gcp_setup;
 mod rate_limit_resets;
 mod security_setup;
+mod usage;
+mod voice_settings;
 mod workspace_routing;
 mod workspace_switching;
 
@@ -1209,6 +1212,37 @@ impl AccountRequestProcessor {
         &self,
         params: GetAccountRateLimitsParams,
     ) -> Result<GetAccountRateLimitsResponse, JSONRPCErrorError> {
+        if let Some(thread_id) = params.thread_id.as_deref() {
+            let thread_id = ThreadId::from_string(thread_id)
+                .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+            let thread = self
+                .thread_manager
+                .get_thread(thread_id)
+                .await
+                .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
+            let config = thread.config().await;
+            self.config_manager
+                .check_thread_model_provider(&config)
+                .await
+                .map_err(|err| config_load_error(&err))?;
+            if config.model_provider.usage_url.is_some() {
+                return usage::read(&config, Arc::clone(&self.auth_manager)).await;
+            }
+            if !provider_uses_first_party_auth_path(&config.model_provider) {
+                return Err(usage::unavailable(&config.model_provider_id));
+            }
+        }
+
+        // Thread overrides select the provider, but must not redirect ChatGPT account credentials.
+        let config = self
+            .config_manager
+            .load_latest_config(/*fallback_cwd*/ None)
+            .await
+            .map_err(|err| config_load_error(&err))?;
+        if params.thread_id.is_none() && config.model_provider.usage_url.is_some() {
+            return usage::read(&config, Arc::clone(&self.auth_manager)).await;
+        }
+
         let Some((auth, http_client_factory)) =
             self.auth_manager.auth_with_http_client_factory().await
         else {
@@ -1223,7 +1257,9 @@ impl AccountRequestProcessor {
             ));
         }
 
-        let client = self.backend_client(&auth, http_client_factory).await?;
+        let client = self
+            .backend_client_for_config(&config, &auth, http_client_factory)
+            .await?;
 
         let usage_request = async {
             if params.supports_luna_reserve
@@ -1616,9 +1652,13 @@ pub(crate) async fn logout_configured_account(
     // process can commit after deletion but before the account is removed.
     let enterprise_guard =
         if let Some((credential_name, issuer, keyring_backend)) = enterprise_grant {
-            EnterpriseOAuthCredentialGuard::acquire(&credential_name, &issuer, keyring_backend)
-                .await
-                .map(Some)
+            EnterpriseOAuthCredentialGuard::acquire_for_logout(
+                &credential_name,
+                &issuer,
+                config.mcp_oauth_credentials_store_mode,
+                keyring_backend,
+            )
+            .await
         } else {
             Ok(None)
         };

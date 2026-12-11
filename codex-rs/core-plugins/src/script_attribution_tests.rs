@@ -217,6 +217,7 @@ async fn resolves_relocated_script_through_executor_filesystem() {
                 &command(&["python", "scripts/run.py"]),
                 &cwd,
                 LOCAL_FS.as_ref(),
+                /*sandbox*/ None,
             )
             .await,
         Some(PluginCommandAttribution {
@@ -232,6 +233,7 @@ async fn resolves_relocated_script_through_executor_filesystem() {
                 &command(&["python", "scripts/run.py"]),
                 &cwd,
                 LOCAL_FS.as_ref(),
+                /*sandbox*/ None,
             )
             .await,
         None
@@ -796,7 +798,7 @@ async fn assert_executor_resolution(
 ) {
     assert_eq!(
         roots
-            .resolve_executor_attribution(command, cwd, LOCAL_FS.as_ref())
+            .resolve_executor_attribution(command, cwd, LOCAL_FS.as_ref(), /*sandbox*/ None)
             .await,
         Some(PluginCommandAttribution {
             plugin_id: plugin_id.clone(),
@@ -1168,7 +1170,7 @@ async fn unrelated_scripts_skip_executor_lookup() -> anyhow::Result<()> {
     // An executor lookup waits for provisioning; unrelated scripts must finish immediately.
     assert_eq!(
         futures::future::join3(
-            roots.resolve_executor_attribution(&command, &cwd, fs.as_ref()),
+            roots.resolve_executor_attribution(&command, &cwd, fs.as_ref(), /*sandbox*/ None),
             roots.resolve_metrics_operation_in_filesystem(&command, &cwd, fs.as_ref()),
             PluginMeasurementTarget::from_command(&command, &cwd, fs.as_ref()),
         )
@@ -1176,4 +1178,48 @@ async fn unrelated_scripts_skip_executor_lookup() -> anyhow::Result<()> {
         Some((None, None, None)),
     );
     Ok(())
+}
+
+#[test]
+fn registry_matches_one_declared_script_without_a_filesystem() {
+    let id = "example@openai-curated-remote";
+    let yaml = "version: 1\noperations:\n  build:\n    path: ./scripts/build.js\n    measurements:\n      elapsed: {}";
+    let registry = crate::PluginMetricsRegistry::from_manifests(&[(id, yaml)]).unwrap();
+    let expected = ResolvedPluginMetricsOperation {
+        plugin_id: PluginId::parse(id).unwrap(),
+        operation: PluginMetricsOperation {
+            operation_name: "build".to_string(),
+            measurements: BTreeMap::from([(
+                "elapsed".to_string(),
+                PluginMeasurementDefinition {
+                    enum_dimensions: BTreeMap::new(),
+                },
+            )]),
+        },
+    };
+    for root in [
+        "file:///home/plugins/cache/openai-curated-remote/example/1.1.7",
+        "file:///C:/home/plugins/cache/openai-curated-remote/example/2.0.0-rc",
+    ] {
+        let cwd = PathUri::parse(root).unwrap();
+        let command = ["sh", "-lc", "node ./scripts/build.js arg"].map(str::to_owned);
+        assert_eq!(registry.resolve(&command, &cwd), Some(expected.clone()));
+    }
+
+    let cwd = PathUri::parse("file:///home").unwrap();
+    for script in [
+        "plugins/cache/other/example/1/scripts/build.js",
+        "plugins/cache/openai-curated-remote/example/1/scripts/Build.js",
+        "plugins/cache/openai-curated-remote/example/1/prefix/scripts/build.js",
+        "plugins/cache/openai-curated-remote/example/1/scripts/build.js && true",
+        "plugins/cache/other/a/1/plugins/cache/openai-curated-remote/example/1/scripts/build.js",
+        "plugins/cache/openai-curated-remote/example/1/../2/scripts/build.js",
+        "plugins/cache/openai-curated-remote/example/bad@version/scripts/build.js",
+    ] {
+        let command = vec!["sh".into(), "-lc".into(), format!("node {script}")];
+        assert_eq!(registry.resolve(&command, &cwd), None, "{script}");
+    }
+    assert!(crate::PluginMetricsRegistry::from_manifests(&[(id, yaml), (id, yaml)]).is_none());
+    let unsafe_path = yaml.replace("./scripts", "../scripts");
+    assert!(crate::PluginMetricsRegistry::from_manifests(&[(id, &unsafe_path)]).is_none());
 }

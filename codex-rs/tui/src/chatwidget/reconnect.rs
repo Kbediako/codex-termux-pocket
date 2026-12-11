@@ -25,6 +25,8 @@ impl ChatWidget {
     }
 
     fn pause_for_disconnect_inner(&mut self, preserve_startup_input: bool) {
+        // Local pickers can survive disconnect, but queued server prompts cannot.
+        self.bottom_pane.clear_delayed_prompts();
         self.permission_discovery = None;
         self.invalidate_permission_discovery();
         if !preserve_startup_input {
@@ -45,16 +47,48 @@ impl ChatWidget {
                 self.restore_user_message_to_composer(message);
             }
         }
+        // Startup notifications from the disconnected transport can no longer
+        // finish. Only real turn activity should keep local commands busy.
+        if self.mcp_startup_status.take().is_some() {
+            self.update_task_running_state();
+        }
+        self.show_reconnecting();
+        self.statusline_disconnected = true;
+        self.refresh_status_line();
+    }
+
+    pub(crate) fn accepts_reconnect_shortcut(&self) -> bool {
+        self.bottom_pane.accepts_reconnect_shortcut()
+    }
+
+    pub(crate) fn show_reconnecting(&mut self) {
+        self.bottom_pane
+            .set_status_timer_origin(Some(Instant::now()));
         self.bottom_pane.ensure_status_indicator();
         self.bottom_pane
             .set_interrupt_hint_visible(/*visible*/ false);
         self.set_status_header("Reconnecting to server…".to_string());
-        self.set_footer_hint_override(Some(vec![(
+        self.set_disconnected_footer(/*can_retry*/ false);
+    }
+
+    fn set_disconnected_footer(&mut self, can_retry: bool) {
+        let mut hints = Vec::new();
+        if can_retry {
+            hints.push((
+                crate::key_hint::ctrl(KeyCode::Char('r')).display_label(),
+                if self.composer_is_vim_enabled() {
+                    "reconnect in Insert mode"
+                } else {
+                    "reconnect"
+                }
+                .into(),
+            ));
+        }
+        hints.push((
             crate::key_hint::ctrl(KeyCode::Char('c')).display_label(),
             "quit".into(),
-        )]));
-        self.statusline_disconnected = true;
-        self.refresh_status_line();
+        ));
+        self.set_footer_hint_override(Some(hints));
     }
 
     /// Restore local input only after replay, which can otherwise move interrupted queues into the draft.
@@ -106,7 +140,12 @@ impl ChatWidget {
                 .input_queue
                 .queued_user_messages
                 .iter()
-                .find(|message| matches!(message.delivery, MessageDelivery::Unconfirmed(_)))
+                .find(|message| {
+                    matches!(
+                        message.delivery,
+                        MessageDelivery::Unconfirmed(_) | MessageDelivery::HeldSteer { .. }
+                    )
+                })
         {
             let preview = user_message_preview_text(message, /*history_record*/ None);
             let preview = if preview.trim().is_empty() {
@@ -122,7 +161,20 @@ impl ChatWidget {
         self.update_task_running_state();
     }
 
-    pub(super) fn reconcile_recovered_messages(&mut self, confirmed_message_ids: &[String]) {
+    /// Only submissions in flight need conversion to confirmed or held input.
+    pub(crate) fn reconcile_cloud_input(&mut self, confirmed: &[String]) {
+        if (self.input_queue.user_turn_pending_start || !self.input_queue.pending_steers.is_empty())
+            && let Some(mut input) = self.capture_thread_input_state()
+        {
+            input.reconcile_confirmed_messages(confirmed);
+            input.reconnect_pending = true;
+            self.restore_reconnected_input(Some(input), confirmed);
+        } else {
+            self.reconcile_recovered_messages(confirmed);
+        }
+    }
+
+    pub(crate) fn reconcile_recovered_messages(&mut self, confirmed_message_ids: &[String]) {
         super::user_messages::remove_confirmed_queued_messages(
             &mut self.input_queue.queued_user_messages,
             &mut self.input_queue.queued_user_message_history_records,
@@ -161,6 +213,9 @@ impl ChatWidget {
         }
         self.input_queue.user_turn_pending_start = false;
         self.input_queue.recovered_queue = true;
+        if self.thread_stream_disconnected {
+            self.flush_answer_stream_with_separator();
+        }
         self.update_task_running_state();
         self.refresh_pending_input_preview();
     }
@@ -201,6 +256,10 @@ impl ChatWidget {
     }
 
     pub(crate) fn cancel_cloud_handoff_input(&mut self) -> CancellationEvent {
+        if self.cloud_submission_freezes_composer() {
+            self.cancel_startup_submission();
+            return CancellationEvent::Handled;
+        }
         // Count buffered terminal input as part of the draft before deciding to quit.
         self.bottom_pane.flush_composer_paste_burst();
         let cancellation = self.bottom_pane.on_ctrl_c();
@@ -222,7 +281,10 @@ impl ChatWidget {
         if self.is_read_only_view() {
             return KeyEventAction::None;
         }
-        if mode == RestrictedInputMode::DraftHandoff {
+        if mode.is_handoff() {
+            if self.cloud_submission_pending() && self.handle_startup_submission_key(key) {
+                return KeyEventAction::None;
+            }
             // Buffered typing also belongs to the draft. Queue the usual quit only when
             // Ctrl+D has no draft or active input surface to edit.
             if Self::is_ctrl_d_press(key)
@@ -243,18 +305,21 @@ impl ChatWidget {
             if !protected && let Some(action) = self.image_paste_key_action(key, context) {
                 return action;
             }
-            self.bottom_pane.handle_restricted_key(key, mode);
+            let allow_submit = mode == RestrictedInputMode::CloudHandoff && !protected;
+            if self.bottom_pane.handle_draft_handoff_key(key, allow_submit) {
+                let draft = self.composer_draft_snapshot();
+                self.confirm_cloud_draft(draft);
+            }
             self.refresh_startup_recovery();
             return KeyEventAction::None;
         }
-        let startup_key_handled = self.input_queue.startup_submission.is_some()
+        let had_startup_submission = self.input_queue.startup_submission.is_some();
+        let startup_key_handled = had_startup_submission
             && !self.startup_submission_has_protected_input()
             && (key.code == KeyCode::Null || self.handle_startup_submission_key(key));
-        if mode == RestrictedInputMode::Disconnected {
-            self.set_footer_hint_override(Some(vec![(
-                crate::key_hint::ctrl(KeyCode::Char('c')).display_label(),
-                "quit".into(),
-            )]));
+        // Cancelling a confirmed startup prompt clears its footer override.
+        if mode == RestrictedInputMode::Disconnected && had_startup_submission {
+            self.set_disconnected_footer(/*can_retry*/ false);
         }
         if startup_key_handled {
             return KeyEventAction::None;
@@ -293,8 +358,17 @@ impl ChatWidget {
         KeyEventAction::None
     }
 
-    pub(crate) fn reconnect_failed(&mut self) {
-        self.set_status_header("Reconnect failed — check the endpoint, then relaunch".into());
+    pub(crate) fn reconnect_failed(&mut self, can_retry: bool) {
+        self.bottom_pane
+            .set_status_timer_origin(/*started_at*/ None);
+        self.bottom_pane.hide_status_indicator();
+        self.set_disconnected_footer(can_retry);
+        if can_retry {
+            self.add_error_message(
+                "Automatic reconnect failed. Check the server and press Ctrl+R to retry. Your draft is still editable. Copy it before quitting with Ctrl+C.".into(),
+            );
+            return;
+        }
         self.add_error_message(
             "Automatic reconnect could not restore this session. Your draft is still editable. Copy it before quitting with Ctrl+C, then reconnect with the same command.".into(),
         );

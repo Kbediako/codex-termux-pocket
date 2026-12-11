@@ -56,8 +56,8 @@ impl HistoryEntry {
     /// Creates a text-only history entry and decodes persisted mention bindings.
     ///
     /// Persistent history does not store attachments or original element metadata; selected task
-    /// elements are recovered from encoded links. Local in-session submissions should be
-    /// recorded with the full `HistoryEntry` value built by the composer; using `new` for a local
+    /// and account tool elements are recovered from encoded links. Local in-session submissions
+    /// should use the full `HistoryEntry` built by the composer; using `new` for a local
     /// image or paste submission would make recall lose placeholder ownership.
     pub(crate) fn new(text: String) -> Self {
         Self::new_with_at_mentions(text, /*at_mentions_enabled*/ true)
@@ -66,7 +66,7 @@ impl HistoryEntry {
     pub(crate) fn new_with_at_mentions(text: String, at_mentions_enabled: bool) -> Self {
         let decoded = decode_history_mentions_with_at_mentions(&text, at_mentions_enabled);
         let text_elements = decoded
-            .task_mention_ranges
+            .linked_mention_ranges
             .into_iter()
             .map(|range| TextElement::new(range.into(), /*placeholder*/ None))
             .collect();
@@ -1070,7 +1070,10 @@ mod tests {
             disabled,
             HistoryEntryResponse::Found(HistoryEntry {
                 text: "$sample and $figma".to_string(),
-                text_elements: Vec::new(),
+                text_elements: vec![
+                    TextElement::new((0..7).into(), /*placeholder*/ None),
+                    TextElement::new((12..18).into(), /*placeholder*/ None)
+                ],
                 local_image_paths: Vec::new(),
                 remote_image_urls: Vec::new(),
                 mention_bindings: vec![
@@ -1101,7 +1104,10 @@ mod tests {
             enabled,
             HistoryEntryResponse::Found(HistoryEntry {
                 text: "@sample and $figma".to_string(),
-                text_elements: Vec::new(),
+                text_elements: vec![
+                    TextElement::new((0..7).into(), /*placeholder*/ None),
+                    TextElement::new((12..18).into(), /*placeholder*/ None)
+                ],
                 local_image_paths: Vec::new(),
                 remote_image_urls: Vec::new(),
                 mention_bindings: vec![
@@ -1196,13 +1202,15 @@ mod tests {
     }
 
     #[test]
-    fn search_matches_local_history_and_stops_at_boundaries() {
+    fn local_history_search_skips_duplicates_and_stops_at_boundaries() {
         let (tx, _rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx);
 
         let mut history = ChatComposerHistory::new();
         history.record_local_submission(HistoryEntry::new("git status".to_string()));
         history.record_local_submission(HistoryEntry::new("cargo test -p codex-tui".to_string()));
+        history.record_local_submission(HistoryEntry::new("git status".to_string()));
+        history.record_local_submission(HistoryEntry::new("cargo fmt".to_string()));
         history.record_local_submission(HistoryEntry::new("git diff".to_string()));
 
         assert_eq!(
@@ -1252,55 +1260,6 @@ mod tests {
         );
         assert_eq!(
             HistorySearchResult::AtBoundary,
-            history.search(
-                "git",
-                HistorySearchDirection::Newer,
-                /*restart*/ false,
-                &tx
-            )
-        );
-    }
-
-    #[test]
-    fn search_skips_duplicate_local_matches() {
-        let (tx, _rx) = unbounded_channel::<AppEvent>();
-        let tx = AppEventSender::new(tx);
-
-        let mut history = ChatComposerHistory::new();
-        history.record_local_submission(HistoryEntry::new("git status".to_string()));
-        history.record_local_submission(HistoryEntry::new("cargo test -p codex-tui".to_string()));
-        history.record_local_submission(HistoryEntry::new("git status".to_string()));
-        history.record_local_submission(HistoryEntry::new("git diff".to_string()));
-
-        assert_eq!(
-            HistorySearchResult::Found(HistoryEntry::new("git diff".to_string())),
-            history.search(
-                "git",
-                HistorySearchDirection::Older,
-                /*restart*/ true,
-                &tx
-            )
-        );
-        assert_eq!(
-            HistorySearchResult::Found(HistoryEntry::new("git status".to_string())),
-            history.search(
-                "git",
-                HistorySearchDirection::Older,
-                /*restart*/ false,
-                &tx
-            )
-        );
-        assert_eq!(
-            HistorySearchResult::AtBoundary,
-            history.search(
-                "git",
-                HistorySearchDirection::Older,
-                /*restart*/ false,
-                &tx
-            )
-        );
-        assert_eq!(
-            HistorySearchResult::Found(HistoryEntry::new("git diff".to_string())),
             history.search(
                 "git",
                 HistorySearchDirection::Newer,

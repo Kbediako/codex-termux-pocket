@@ -1,11 +1,11 @@
 use crate::notification_media::without_notification_media;
 use crate::outgoing_message::ClientRequestResult;
 use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
-use crate::request_processors::thread_settings_from_config_snapshot;
+use crate::request_processors::thread_settings_updated_notification;
 use crate::server_request_error::is_turn_transition_server_request_error;
 use crate::thread_state::PendingNetworkApproval;
-use crate::thread_state::ThreadListenerCommand;
 use crate::thread_state::ThreadState;
+use crate::thread_state::finish_prompt;
 use crate::thread_state::resolve_server_request_on_thread_listener;
 use crate::thread_status::ThreadWatchActiveGuard;
 use crate::thread_status::ThreadWatchManager;
@@ -15,7 +15,6 @@ use codex_app_server_protocol::AuthRecoveryNotification;
 use codex_app_server_protocol::CodexErrorInfo as V2CodexErrorInfo;
 use codex_app_server_protocol::CommandAction as V2ParsedCommand;
 use codex_app_server_protocol::CommandExecutionApprovalDecision;
-use codex_app_server_protocol::CommandExecutionPresentation;
 use codex_app_server_protocol::CommandExecutionRequestApprovalParams;
 use codex_app_server_protocol::CommandExecutionRequestApprovalResponse;
 use codex_app_server_protocol::CommandExecutionSource;
@@ -44,7 +43,6 @@ use codex_app_server_protocol::ModelSafetyBufferingUpdatedNotification;
 use codex_app_server_protocol::ModelVerificationNotification;
 use codex_app_server_protocol::NetworkApprovalContext as V2NetworkApprovalContext;
 use codex_app_server_protocol::NetworkPolicyAmendment as V2NetworkPolicyAmendment;
-use codex_app_server_protocol::NetworkPolicyRuleAction as V2NetworkPolicyRuleAction;
 use codex_app_server_protocol::PermissionsRequestApprovalParams;
 use codex_app_server_protocol::PermissionsRequestApprovalResponse;
 use codex_app_server_protocol::RawResponseCompletedNotification;
@@ -67,7 +65,6 @@ use codex_app_server_protocol::ThreadRealtimeSdpNotification;
 use codex_app_server_protocol::ThreadRealtimeStartedNotification;
 use codex_app_server_protocol::ThreadRealtimeTranscriptDeltaNotification;
 use codex_app_server_protocol::ThreadRealtimeTranscriptDoneNotification;
-use codex_app_server_protocol::ThreadSettingsUpdatedNotification;
 use codex_app_server_protocol::ThreadTokenUsage;
 use codex_app_server_protocol::ThreadTokenUsageUpdatedNotification;
 use codex_app_server_protocol::ToolRequestUserInputOption;
@@ -130,13 +127,8 @@ use tokio::sync::Mutex;
 use tokio::sync::oneshot;
 use tracing::error;
 
-enum CommandExecutionApprovalPresentation {
-    Network(V2NetworkApprovalContext),
-    Command(CommandExecutionCompletionItem),
-}
-
 #[derive(Debug, PartialEq)]
-pub(crate) struct CommandExecutionCompletionItem {
+struct CommandExecutionCompletionItem {
     model_context: Option<ModelInvocationContext>,
     plugin_id: Option<String>,
     script_path: Option<String>,
@@ -169,7 +161,7 @@ pub(crate) async fn apply_bespoke_event_handling(
     if finishes_latest_turn {
         outgoing.abort_pending_server_requests().await;
     }
-    let approval_starts_command = msg.command_approval_start().is_some();
+    let assessment_starts_command = msg.guardian_command_start().is_some();
     match msg {
         EventMsg::TurnStarted(payload) => {
             outgoing.abort_pending_server_requests().await;
@@ -181,6 +173,7 @@ pub(crate) async fn apply_bespoke_event_handling(
                 let turn = state.active_turn_metadata_snapshot().map(Turn::from);
                 turn.unwrap_or_else(|| Turn {
                     id: payload.turn_id.clone(),
+                    client_turn_id: payload.client_turn_id,
                     root_turn_id: payload.root_turn_id.clone(),
                     items: Vec::new(),
                     items_view: TurnItemsView::NotLoaded,
@@ -243,6 +236,7 @@ pub(crate) async fn apply_bespoke_event_handling(
                 name: update.server,
                 environment_id: update.environment_id,
                 status,
+                duration_ms: update.duration_ms,
                 error,
                 failure_reason,
             };
@@ -344,7 +338,7 @@ pub(crate) async fn apply_bespoke_event_handling(
             } else {
                 assessment.turn_id.clone()
             };
-            if approval_starts_command
+            if assessment_starts_command
                 && let Some((target_item_id, completion_item)) = pending_command_execution.as_ref()
             {
                 start_command_execution_item(
@@ -701,11 +695,8 @@ pub(crate) async fn apply_bespoke_event_handling(
                 .map(CommandExecutionApprovalDecision::from)
                 .collect::<Vec<_>>();
             let ExecApprovalRequestEvent {
-                model_context,
                 kind,
                 call_id,
-                plugin_id,
-                script_path,
                 approval_id,
                 turn_id,
                 environment_id,
@@ -737,8 +728,6 @@ pub(crate) async fn apply_bespoke_event_handling(
                     return;
                 }
             };
-            let command_presentation =
-                CommandExecutionPresentation::from_raw(&command, &parsed_cmd, &cwd_uri);
             // Approval requests retain the exact command; only history is redacted.
             let command_actions = match cwd_uri.to_abs_path() {
                 Ok(native_cwd) => parsed_cmd
@@ -750,50 +739,12 @@ pub(crate) async fn apply_bespoke_event_handling(
                     command: shlex_join(&command),
                 }],
             };
-            let presentation = if let Some(network_approval_context) =
-                network_approval_context.map(V2NetworkApprovalContext::from)
-            {
-                CommandExecutionApprovalPresentation::Network(network_approval_context)
+            let network_approval_context =
+                network_approval_context.map(V2NetworkApprovalContext::from);
+            let (command, cwd, command_actions) = if network_approval_context.is_some() {
+                (None, None, None)
             } else {
-                let completion_item = CommandExecutionCompletionItem {
-                    model_context,
-                    plugin_id,
-                    script_path,
-                    command: command_presentation.command,
-                    cwd: cwd.clone(),
-                    command_actions: command_presentation.command_actions,
-                };
-                CommandExecutionApprovalPresentation::Command(completion_item)
-            };
-            let (network_approval_context, command, cwd, command_actions, completion_item) =
-                match presentation {
-                    CommandExecutionApprovalPresentation::Network(network_approval_context) => {
-                        (Some(network_approval_context), None, None, None, None)
-                    }
-                    CommandExecutionApprovalPresentation::Command(completion_item) => (
-                        None,
-                        Some(shlex_join(&command)),
-                        Some(completion_item.cwd.clone()),
-                        Some(command_actions),
-                        (kind != codex_protocol::approvals::ExecApprovalKind::HumanCommand)
-                            .then_some(completion_item),
-                    ),
-                };
-            let opened_command_item = if approval_starts_command
-                && let Some(completion_item) = completion_item.as_ref()
-            {
-                start_command_execution_item(
-                    &conversation_id,
-                    event_turn_id.clone(),
-                    call_id.clone(),
-                    started_at_ms,
-                    completion_item,
-                    &outgoing,
-                    &thread_state,
-                )
-                .await
-            } else {
-                false
+                (Some(shlex_join(&command)), Some(cwd), Some(command_actions))
             };
             let proposed_execpolicy_amendment_v2 =
                 proposed_execpolicy_amendment.map(V2ExecPolicyAmendment::from);
@@ -846,15 +797,10 @@ pub(crate) async fn apply_bespoke_event_handling(
             tokio::spawn(async move {
                 on_command_execution_request_approval_response(
                     event_turn_id,
-                    conversation_id,
-                    approval_id,
-                    call_id,
-                    completion_item,
-                    opened_command_item,
+                    approval_id.unwrap_or(call_id),
                     pending_request_id,
                     rx,
                     conversation,
-                    outgoing,
                     thread_state,
                     permission_guard,
                 )
@@ -873,6 +819,9 @@ pub(crate) async fn apply_bespoke_event_handling(
             }
         }
         EventMsg::RequestUserInput(request) => {
+            let Some(reply) = conversation.question_reply(&request).await else {
+                return;
+            };
             let user_input_guard = thread_watch_manager
                 .note_user_input_requested(&conversation_id.to_string())
                 .await;
@@ -909,10 +858,10 @@ pub(crate) async fn apply_bespoke_event_handling(
                 .await;
             tokio::spawn(async move {
                 on_request_user_input_response(
-                    event_turn_id,
+                    outgoing,
+                    reply,
                     pending_request_id,
                     rx,
-                    conversation,
                     thread_state,
                     user_input_guard,
                 )
@@ -992,6 +941,9 @@ pub(crate) async fn apply_bespoke_event_handling(
             });
         }
         EventMsg::RequestPermissions(request) => {
+            let Some(reply) = conversation.permissions_reply(&request).await else {
+                return;
+            };
             let permission_guard = thread_watch_manager
                 .note_permission_requested(&conversation_id.to_string())
                 .await;
@@ -1003,9 +955,9 @@ pub(crate) async fn apply_bespoke_event_handling(
             };
             let params = PermissionsRequestApprovalParams {
                 thread_id: conversation_id.to_string(),
-                turn_id: request.turn_id.clone(),
-                item_id: request.call_id.clone(),
-                environment_id: request.environment_id.clone(),
+                turn_id: request.turn_id,
+                item_id: request.call_id,
+                environment_id: request.environment_id,
                 started_at_ms: request.started_at_ms,
                 cwd: request_cwd,
                 reason: request.reason,
@@ -1015,16 +967,14 @@ pub(crate) async fn apply_bespoke_event_handling(
                 .send_request(ServerRequestPayload::PermissionsRequestApproval(params))
                 .await;
             let pending_response = PendingRequestPermissionsResponse {
-                call_id: request.call_id,
-                conversation_id,
-                turn_id: request.turn_id,
+                reply,
                 pending_request_id,
                 outgoing,
                 receiver: rx,
                 request_permissions_guard: permission_guard,
             };
             tokio::spawn(async move {
-                on_request_permissions_response(pending_response, conversation, thread_state).await;
+                on_request_permissions_response(pending_response, thread_state).await;
             });
         }
         EventMsg::DynamicToolCallRequest(_)
@@ -1084,6 +1034,22 @@ pub(crate) async fn apply_bespoke_event_handling(
             handle_token_count_event(conversation_id, event_turn_id, token_count_event, &outgoing)
                 .await;
         }
+        EventMsg::PermissionReplyError { message } => {
+            // Only a still-active requesting turn has a summary to mark unread.
+            handle_error_notification(
+                conversation_id,
+                &event_turn_id,
+                TurnError {
+                    message,
+                    misalignment: None,
+                    codex_error_info: None,
+                    additional_details: None,
+                },
+                &outgoing,
+                &thread_state,
+            )
+            .await;
+        }
         EventMsg::Error(ev) => {
             thread_watch_manager
                 .note_system_error(&conversation_id.to_string())
@@ -1124,7 +1090,7 @@ pub(crate) async fn apply_bespoke_event_handling(
         EventMsg::ViewImageToolCall(_) => {}
         EventMsg::ItemStarted(event) => {
             let should_emit = match &event.item {
-                // Approval and guardian flows can emit the command start notification before core
+                // Guardian can emit the command start notification before core
                 // emits the canonical item. Keep the first observed start and suppress that duplicate.
                 CoreTurnItem::CommandExecution(item) => thread_state
                     .lock()
@@ -1134,6 +1100,9 @@ pub(crate) async fn apply_bespoke_event_handling(
             };
             let dynamic_tool_call_params = match &event.item {
                 CoreTurnItem::DynamicToolCall(item) => Some(DynamicToolCallParams {
+                    supported_result_format: Some(
+                        codex_app_server_protocol::DynamicToolResultFormat::StructuredContent,
+                    ),
                     thread_id: conversation_id.to_string(),
                     turn_id: event.turn_id.clone(),
                     call_id: item.id.clone(),
@@ -1233,6 +1202,7 @@ pub(crate) async fn apply_bespoke_event_handling(
                     event_turn_id,
                     TurnCompletionMetadata {
                         status: TurnStatus::Interrupted,
+                        client_turn_id: aborted.client_turn_id,
                         root_turn_id: aborted.root_turn_id,
                         error: aborted.error.map(TurnError::from),
                         last_agent_message: None,
@@ -1317,27 +1287,19 @@ pub(crate) async fn apply_bespoke_event_handling(
         }
         EventMsg::ThreadRolledBack(_) | EventMsg::ThreadQueueChanged(_) => {}
         EventMsg::ThreadSettingsApplied(_) => {
-            let (mut config_snapshot, selected_service_tier) =
-                conversation.resume_config_snapshot().await;
-            config_snapshot.service_tier = selected_service_tier;
-            let thread_settings = match thread_settings_from_config_snapshot(&config_snapshot) {
-                Ok(settings) => settings,
-                Err(error) => {
-                    tracing::warn!(%conversation_id, message = %error.message, "cannot publish thread settings");
-                    return;
-                }
+            let Some(notification) =
+                thread_settings_updated_notification(conversation_id, &conversation).await
+            else {
+                return;
             };
-            let changed = {
-                let mut state = thread_state.lock().await;
-                state.note_thread_settings(thread_settings.clone())
-            };
+            let changed = thread_state
+                .lock()
+                .await
+                .note_thread_settings(notification.thread_settings.clone());
             if changed {
                 outgoing
                     .send_server_notification(ServerNotification::ThreadSettingsUpdated(
-                        ThreadSettingsUpdatedNotification {
-                            thread_id: conversation_id.to_string(),
-                            thread_settings,
-                        },
+                        notification,
                     ))
                     .await;
             }
@@ -1410,6 +1372,7 @@ async fn handle_turn_plan_update(
 
 struct TurnCompletionMetadata {
     status: TurnStatus,
+    client_turn_id: Option<String>,
     root_turn_id: Option<String>,
     error: Option<TurnError>,
     last_agent_message: Option<ThreadItem>,
@@ -1432,6 +1395,7 @@ async fn emit_turn_completed_with_status(
         thread_id: conversation_id.to_string(),
         turn: Turn {
             id: event_turn_id,
+            client_turn_id: turn_completion_metadata.client_turn_id,
             root_turn_id: turn_completion_metadata.root_turn_id,
             items,
             items_view,
@@ -1538,7 +1502,7 @@ async fn start_command_execution_item(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn complete_command_execution_item(
+async fn complete_command_execution_item(
     conversation_id: &ThreadId,
     turn_id: String,
     item_id: String,
@@ -1577,7 +1541,7 @@ pub(crate) async fn complete_command_execution_item(
         turn_id,
         item,
         Some(started_at_ms),
-        // Guardian supplies the decision time used on resume. Manual approvals are timed here.
+        // Guardian supplies the decision time used on resume.
         completed_at_ms.unwrap_or_else(now_unix_timestamp_ms),
     );
     outgoing
@@ -1604,6 +1568,7 @@ async fn handle_turn_complete(
         event_turn_id,
         TurnCompletionMetadata {
             status,
+            client_turn_id: turn_complete_event.client_turn_id,
             root_turn_id: turn_complete_event.root_turn_id,
             error,
             last_agent_message,
@@ -1630,6 +1595,7 @@ async fn handle_turn_interrupted(
         event_turn_id,
         TurnCompletionMetadata {
             status: TurnStatus::Interrupted,
+            client_turn_id: turn_aborted_event.client_turn_id,
             root_turn_id: turn_aborted_event.root_turn_id,
             error: turn_aborted_event.error.map(TurnError::from),
             last_agent_message: None,
@@ -1716,63 +1682,44 @@ async fn handle_error_notification(
 }
 
 async fn on_request_user_input_response(
-    event_turn_id: String,
+    outgoing: ThreadScopedOutgoingMessageSender,
+    reply: codex_core::ReplyTo<CoreRequestUserInputResponse>,
     pending_request_id: RequestId,
     receiver: oneshot::Receiver<ClientRequestResult>,
-    conversation: Arc<CodexThread>,
     thread_state: Arc<Mutex<ThreadState>>,
     user_input_guard: ThreadWatchActiveGuard,
 ) {
-    let response = receiver.await;
-    resolve_server_request_on_thread_listener(&thread_state, pending_request_id).await;
-    drop(user_input_guard);
-    let value = match response {
-        Ok(Ok(value)) => value,
+    let Some(response) = finish_prompt(
+        &outgoing,
+        reply.closed(),
+        pending_request_id,
+        receiver,
+        &thread_state,
+        user_input_guard,
+    )
+    .await
+    else {
+        return;
+    };
+    let answers = match response {
+        Ok(Ok(value)) => serde_json::from_value::<ToolRequestUserInputResponse>(value)
+            .map(|answer| answer.answers)
+            .unwrap_or_else(|_| {
+                error!("failed to deserialize ToolRequestUserInputResponse");
+                HashMap::new()
+            }),
         Ok(Err(err)) if is_turn_transition_server_request_error(&err) => return,
         Ok(Err(err)) => {
-            error!("request failed with client error: {err:?}");
-            let empty = CoreRequestUserInputResponse {
-                answers: HashMap::new(),
-            };
-            if let Err(err) = conversation
-                .submit(Op::UserInputAnswer {
-                    id: event_turn_id,
-                    response: empty,
-                })
-                .await
-            {
-                error!("failed to submit UserInputAnswer: {err}");
-            }
-            return;
+            error!(code = err.code, "client rejected user input request");
+            HashMap::new()
         }
         Err(err) => {
             error!("request failed: {err:?}");
-            let empty = CoreRequestUserInputResponse {
-                answers: HashMap::new(),
-            };
-            if let Err(err) = conversation
-                .submit(Op::UserInputAnswer {
-                    id: event_turn_id,
-                    response: empty,
-                })
-                .await
-            {
-                error!("failed to submit UserInputAnswer: {err}");
-            }
-            return;
+            HashMap::new()
         }
     };
-
-    let response =
-        serde_json::from_value::<ToolRequestUserInputResponse>(value).unwrap_or_else(|err| {
-            error!("failed to deserialize ToolRequestUserInputResponse: {err}");
-            ToolRequestUserInputResponse {
-                answers: HashMap::new(),
-            }
-        });
     let response = CoreRequestUserInputResponse {
-        answers: response
-            .answers
+        answers: answers
             .into_iter()
             .map(|(id, answer)| {
                 (
@@ -1785,13 +1732,7 @@ async fn on_request_user_input_response(
             .collect(),
     };
 
-    if let Err(err) = conversation
-        .submit(Op::UserInputAnswer {
-            id: event_turn_id,
-            response,
-        })
-        .await
-    {
+    if let Err(err) = reply.send(response).await {
         error!("failed to submit UserInputAnswer: {err}");
     }
 }
@@ -1893,21 +1834,27 @@ fn mcp_server_elicitation_response_from_client_result(
 
 async fn on_request_permissions_response(
     pending_response: PendingRequestPermissionsResponse,
-    conversation: Arc<CodexThread>,
     thread_state: Arc<Mutex<ThreadState>>,
 ) {
     let PendingRequestPermissionsResponse {
-        call_id,
-        conversation_id,
-        turn_id,
+        reply,
         pending_request_id,
         outgoing,
         receiver,
         request_permissions_guard,
     } = pending_response;
-    let response = receiver.await;
-    resolve_server_request_on_thread_listener(&thread_state, pending_request_id.clone()).await;
-    drop(request_permissions_guard);
+    let Some(response) = finish_prompt(
+        &outgoing,
+        reply.closed(),
+        pending_request_id.clone(),
+        receiver,
+        &thread_state,
+        request_permissions_guard,
+    )
+    .await
+    else {
+        return;
+    };
     let response = match request_permissions_response_from_client_result(response) {
         Ok(Some(response)) => response,
         Ok(None) => return,
@@ -1915,20 +1862,8 @@ async fn on_request_permissions_response(
         // remain PathUri after crossing the app-server boundary.
         Err(err) => {
             let message = format!("failed to localize granted filesystem paths: {err}");
-            handle_error_notification(
-                conversation_id,
-                &turn_id,
-                TurnError {
-                    misalignment: None,
-                    message,
-                    codex_error_info: None,
-                    additional_details: None,
-                },
-                &outgoing,
-                &thread_state,
-            )
-            .await;
-            if let Err(err) = conversation.submit(Op::Interrupt).await {
+            outgoing.withdraw_prompt(&pending_request_id).await;
+            if let Err(err) = reply.invalid_paths(message).await {
                 error!("failed to interrupt turn after invalid permission paths: {err}");
             }
             return;
@@ -1936,21 +1871,13 @@ async fn on_request_permissions_response(
     };
     outgoing.track_effective_permissions_approval_response(pending_request_id, response.clone());
 
-    if let Err(err) = conversation
-        .submit(Op::RequestPermissionsResponse {
-            id: call_id,
-            response,
-        })
-        .await
-    {
+    if let Err(err) = reply.send(response).await {
         error!("failed to submit RequestPermissionsResponse: {err}");
     }
 }
 
 struct PendingRequestPermissionsResponse {
-    call_id: String,
-    conversation_id: ThreadId,
-    turn_id: String,
+    reply: codex_core::ReplyTo<CoreRequestPermissionsResponse>,
     pending_request_id: RequestId,
     outgoing: ThreadScopedOutgoingMessageSender,
     receiver: oneshot::Receiver<ClientRequestResult>,
@@ -1964,7 +1891,7 @@ fn request_permissions_response_from_client_result(
         Ok(Ok(value)) => value,
         Ok(Err(err)) if is_turn_transition_server_request_error(&err) => return Ok(None),
         Ok(Err(err)) => {
-            error!("request failed with client error: {err:?}");
+            error!(code = err.code, "client rejected permission request");
             return Ok(Some(CoreRequestPermissionsResponse {
                 permissions: Default::default(),
                 scope: CorePermissionGrantScope::Turn,
@@ -1982,8 +1909,8 @@ fn request_permissions_response_from_client_result(
     };
 
     let response = serde_json::from_value::<PermissionsRequestApprovalResponse>(value)
-        .unwrap_or_else(|err| {
-            error!("failed to deserialize PermissionsRequestApprovalResponse: {err}");
+        .unwrap_or_else(|_| {
+            error!("failed to deserialize PermissionsRequestApprovalResponse");
             PermissionsRequestApprovalResponse {
                 permissions: V2GrantedPermissionProfile::default(),
                 scope: codex_app_server_protocol::PermissionGrantScope::Turn,
@@ -2069,18 +1996,12 @@ async fn on_file_change_request_approval_response(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn on_command_execution_request_approval_response(
     event_turn_id: String,
-    conversation_id: ThreadId,
-    approval_id: Option<String>,
-    item_id: String,
-    completion_item: Option<CommandExecutionCompletionItem>,
-    opened_command_item: bool,
+    approval_id: String,
     pending_request_id: RequestId,
     receiver: oneshot::Receiver<ClientRequestResult>,
     conversation: Arc<CodexThread>,
-    outgoing: ThreadScopedOutgoingMessageSender,
     thread_state: Arc<Mutex<ThreadState>>,
     permission_guard: Option<ThreadWatchActiveGuard>,
 ) {
@@ -2094,130 +2015,48 @@ async fn on_command_execution_request_approval_response(
             .lock()
             .await
             .network_approvals
-            .contains_key(approval_id.as_ref().unwrap_or(&item_id))
+            .contains_key(&approval_id)
     {
         return;
     }
-    let (decision, completion_status) = match response {
-        Ok(Ok(value)) => {
-            match serde_json::from_value::<CommandExecutionRequestApprovalResponse>(value) {
-                Ok(response) => match response.decision {
-                    CommandExecutionApprovalDecision::Accept => (ReviewDecision::Approved, None),
-                    CommandExecutionApprovalDecision::AcceptForSession => {
-                        (ReviewDecision::ApprovedForSession, None)
-                    }
-                    CommandExecutionApprovalDecision::AcceptWithExecpolicyAmendment {
-                        execpolicy_amendment,
-                    } => (
-                        ReviewDecision::ApprovedExecpolicyAmendment {
-                            proposed_execpolicy_amendment: execpolicy_amendment.into_core(),
-                        },
-                        None,
-                    ),
-                    CommandExecutionApprovalDecision::ApplyNetworkPolicyAmendment {
-                        network_policy_amendment,
-                    } => {
-                        let completion_status = match network_policy_amendment.action {
-                            V2NetworkPolicyRuleAction::Allow => None,
-                            V2NetworkPolicyRuleAction::Deny => {
-                                Some(CommandExecutionStatus::Declined)
-                            }
-                        };
-                        (
-                            ReviewDecision::NetworkPolicyAmendment {
-                                network_policy_amendment: network_policy_amendment.into_core(),
-                            },
-                            completion_status,
-                        )
-                    }
-                    CommandExecutionApprovalDecision::Decline => (
-                        ReviewDecision::denied("rejected by user"),
-                        Some(CommandExecutionStatus::Declined),
-                    ),
-                    CommandExecutionApprovalDecision::Cancel => (
-                        ReviewDecision::Abort,
-                        Some(CommandExecutionStatus::Declined),
-                    ),
-                },
-                Err(err) => {
-                    error!("failed to deserialize CommandExecutionRequestApprovalResponse: {err}");
-                    (
-                        ReviewDecision::denied("approval request failed"),
-                        Some(CommandExecutionStatus::Failed),
-                    )
-                }
+    let response = match response {
+        Ok(Ok(value)) => serde_json::from_value::<CommandExecutionRequestApprovalResponse>(value)
+            .map_err(|_| "invalid approval response"),
+        Ok(Err(err)) if is_turn_transition_server_request_error(&err) => return,
+        Ok(Err(_)) => Err("client approval request failed"),
+        Err(_) => Err("approval response channel closed"),
+    };
+    let decision = match response {
+        Ok(response) => match response.decision {
+            CommandExecutionApprovalDecision::Accept => ReviewDecision::Approved,
+            CommandExecutionApprovalDecision::AcceptForSession => {
+                ReviewDecision::ApprovedForSession
             }
-        }
-        Ok(Err(err)) if is_turn_transition_server_request_error(&err) => {
-            // A late approval can open an item after its turn has already cleaned up.
-            if opened_command_item && let Some(completion_item) = completion_item {
-                let state = thread_state.lock().await;
-                if !state.turn_summaries.contains_key(&event_turn_id)
-                    && let Some(sender) = state.listener_command_tx()
-                    && sender
-                        .send(ThreadListenerCommand::CompleteLateCommandApproval {
-                            turn_id: event_turn_id,
-                            item_id,
-                            completion_item: Box::new(completion_item),
-                        })
-                        .is_err()
-                {
-                    error!("failed to complete late command approval: thread listener closed");
-                }
-            }
+            CommandExecutionApprovalDecision::AcceptWithExecpolicyAmendment {
+                execpolicy_amendment,
+            } => ReviewDecision::ApprovedExecpolicyAmendment {
+                proposed_execpolicy_amendment: execpolicy_amendment.into_core(),
+            },
+            CommandExecutionApprovalDecision::ApplyNetworkPolicyAmendment {
+                network_policy_amendment,
+            } => ReviewDecision::NetworkPolicyAmendment {
+                network_policy_amendment: network_policy_amendment.into_core(),
+            },
+            CommandExecutionApprovalDecision::Decline => ReviewDecision::denied("rejected by user"),
+            CommandExecutionApprovalDecision::Cancel => ReviewDecision::Abort,
+        },
+        Err(message) => {
+            error!("{message}");
+            conversation
+                .fail_exec_approval(&approval_id, &event_turn_id)
+                .await;
             return;
         }
-        Ok(Err(err)) => {
-            error!("request failed with client error: {err:?}");
-            (
-                ReviewDecision::denied("approval request failed"),
-                Some(CommandExecutionStatus::Failed),
-            )
-        }
-        Err(err) => {
-            error!("request failed: {err:?}");
-            (
-                ReviewDecision::denied("approval request failed"),
-                Some(CommandExecutionStatus::Failed),
-            )
-        }
     };
-
-    let suppress_subcommand_completion_item = {
-        // For regular shell/unified_exec approvals, approval_id is null.
-        // For zsh-fork subcommand approvals, approval_id is present and
-        // item_id points to the parent command item.
-        if approval_id.is_some() {
-            let state = thread_state.lock().await;
-            state
-                .command_start_times
-                .get(&event_turn_id)
-                .is_some_and(|starts| starts.contains_key(&item_id))
-        } else {
-            false
-        }
-    };
-
-    if let Some(status) = completion_status
-        && !suppress_subcommand_completion_item
-        && let Some(completion_item) = completion_item
-    {
-        complete_command_execution_item(
-            &conversation_id,
-            event_turn_id.clone(),
-            item_id.clone(),
-            completion_item,
-            status,
-            /*completed_at_ms*/ None,
-            &outgoing,
-            &thread_state,
-        )
-        .await;
-    }
 
     if let Err(err) = conversation
         .submit(Op::ExecApproval {
-            id: approval_id.unwrap_or_else(|| item_id.clone()),
+            id: approval_id,
             turn_id: Some(event_turn_id),
             decision,
         })
@@ -2318,6 +2157,7 @@ mod tests {
         TurnCompleteEvent {
             root_turn_id: None,
             turn_id: turn_id.to_string(),
+            client_turn_id: None,
             started_at: None,
             last_agent_message: None,
             error: None,
@@ -2331,6 +2171,7 @@ mod tests {
         TurnAbortedEvent {
             root_turn_id: None,
             turn_id: Some(turn_id.to_string()),
+            client_turn_id: None,
             started_at: None,
             reason: codex_protocol::protocol::TurnAbortReason::Interrupted,
             error: None,
@@ -3194,6 +3035,7 @@ mod tests {
 
     #[tokio::test]
     async fn turn_started_omits_active_snapshot_items() -> Result<()> {
+        let client_turn_id = "caller:thread/turn-1";
         let codex_home = TempDir::new()?;
         let config = load_default_config_for_test(&codex_home).await;
         let thread_manager = Arc::new(
@@ -3219,6 +3061,7 @@ mod tests {
                 &EventMsg::TurnStarted(codex_protocol::protocol::TurnStartedEvent {
                     turn_attribution: None,
                     turn_id: "turn-1".to_string(),
+                    client_turn_id: Some(client_turn_id.to_string()),
                     root_turn_id: None,
                     trace_id: None,
                     started_at: Some(42),
@@ -3256,6 +3099,7 @@ mod tests {
                 msg: EventMsg::TurnStarted(codex_protocol::protocol::TurnStartedEvent {
                     turn_attribution: None,
                     turn_id: "turn-1".to_string(),
+                    client_turn_id: Some(client_turn_id.to_string()),
                     root_turn_id: None,
                     trace_id: None,
                     started_at: Some(42),
@@ -3276,6 +3120,7 @@ mod tests {
         match msg {
             ServerNotification::TurnStarted(n) => {
                 assert_eq!(n.turn.id, "turn-1");
+                assert_eq!(n.turn.client_turn_id.as_deref(), Some(client_turn_id));
                 assert_eq!(n.turn.items_view, TurnItemsView::NotLoaded);
                 assert!(n.turn.items.is_empty());
             }
@@ -3499,6 +3344,9 @@ mod tests {
         assert_eq!(
             params,
             DynamicToolCallParams {
+                supported_result_format: Some(
+                    codex_app_server_protocol::DynamicToolResultFormat::StructuredContent
+                ),
                 thread_id: conversation_id.to_string(),
                 turn_id: "turn-1".to_string(),
                 call_id: "dynamic-1".to_string(),
@@ -3514,6 +3362,7 @@ mod tests {
     async fn test_handle_turn_complete_emits_completed_without_error() -> Result<()> {
         let conversation_id = ThreadId::new();
         let event_turn_id = "complete1".to_string();
+        let client_turn_id = "caller:completed";
         let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
         let outgoing = Arc::new(OutgoingMessageSender::new(
             tx,
@@ -3536,7 +3385,10 @@ mod tests {
             &thread_state,
         )
         .await;
-        let event = turn_complete_event(&event_turn_id);
+        let event = TurnCompleteEvent {
+            client_turn_id: Some(client_turn_id.to_string()),
+            ..turn_complete_event(&event_turn_id)
+        };
         {
             let mut state = thread_state.lock().await;
             state.track_current_turn_event(
@@ -3544,6 +3396,7 @@ mod tests {
                 &EventMsg::TurnStarted(codex_protocol::protocol::TurnStartedEvent {
                     turn_attribution: None,
                     turn_id: event_turn_id.clone(),
+                    client_turn_id: Some(client_turn_id.to_string()),
                     root_turn_id: None,
                     trace_id: None,
                     started_at: Some(42),
@@ -3614,6 +3467,7 @@ mod tests {
         match msg {
             ServerNotification::TurnCompleted(n) => {
                 assert_eq!(n.turn.id, event_turn_id);
+                assert_eq!(n.turn.client_turn_id.as_deref(), Some(client_turn_id));
                 assert_eq!(n.turn.status, TurnStatus::Completed);
                 assert_eq!(n.turn.items_view, TurnItemsView::Summary);
                 assert!(matches!(
@@ -3636,6 +3490,7 @@ mod tests {
     async fn test_handle_turn_interrupted_emits_interrupted_without_error() -> Result<()> {
         let conversation_id = ThreadId::new();
         let event_turn_id = "interrupt1".to_string();
+        let client_turn_id = "caller:interrupted";
         let thread_state = new_thread_state();
         thread_state
             .lock()
@@ -3668,6 +3523,7 @@ mod tests {
             event_turn_id.clone(),
             TurnAbortedEvent {
                 root_turn_id: Some("root-a".to_string()),
+                client_turn_id: Some(client_turn_id.to_string()),
                 ..turn_aborted_event(&event_turn_id)
             },
             &outgoing,
@@ -3679,6 +3535,7 @@ mod tests {
         match msg {
             ServerNotification::TurnCompleted(n) => {
                 assert_eq!(n.turn.id, event_turn_id);
+                assert_eq!(n.turn.client_turn_id.as_deref(), Some(client_turn_id));
                 assert_eq!(n.turn.root_turn_id.as_deref(), Some("root-a"));
                 assert_eq!(n.turn.status, TurnStatus::Interrupted);
                 assert_eq!(n.turn.error, None);
@@ -3701,6 +3558,7 @@ mod tests {
             &EventMsg::TurnStarted(codex_protocol::protocol::TurnStartedEvent {
                 turn_attribution: None,
                 turn_id: event_turn_id.clone(),
+                client_turn_id: None,
                 root_turn_id: None,
                 trace_id: None,
                 started_at: Some(42),
