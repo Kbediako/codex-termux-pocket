@@ -149,8 +149,8 @@ run_selected_libtest() {
       }
     ' <<< "${test_list}")"
   fi
-
-__BATCH_SHARD_FILTER__  if [[ -z "${test_list}" ]]; then
+__BATCH_SHARD_FILTER__
+  if [[ -z "${test_list}" ]]; then
     exit 0
   fi
 
