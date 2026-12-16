@@ -6,6 +6,8 @@
 
 use super::*;
 use crate::app_backtrack::SIDE_EDIT_PREVIOUS_UNAVAILABLE_MESSAGE;
+use crate::keymap::KeyChordMatch;
+use crate::keymap::KeymapActionId;
 use crate::keymap::KeymapContextSet;
 
 mod select_mode;
@@ -16,6 +18,9 @@ impl App {
             .current_mut()
             .chat_widget
             .apply_keymap_update(config, &self.keymap);
+        if self.agents_overview.workspace.is_open() {
+            self.repaint_agents_overview();
+        }
     }
 
     pub(super) fn resolve_key_layout(&self, tui: &tui::Tui, key: KeyEvent) -> KeyEvent {
@@ -30,6 +35,25 @@ impl App {
             return false;
         }
         self.overlay.is_some()
+    }
+
+    fn inactive_pane_prefix(&self, prefix: KeyBinding, contexts: KeymapContextSet) -> bool {
+        !self.can_hide_all_sidebars()
+            && !self.keymap.chords.bindings.iter().any(|binding| {
+                binding.chord.prefix == prefix
+                    && binding.action != KeymapActionId::HIDE_ALL_SIDEBARS
+                    && contexts.contains_action(binding.action)
+            })
+    }
+
+    // Image paste and legacy agent navigation are outside the configurable keymap.
+    fn fixed_composer_shortcut(&self, key: KeyEvent) -> bool {
+        let legacy = !self.enhanced_keys_supported;
+        !self.agents_overview_has_focus()
+            && (self.chat_widget.is_image_paste_key(key)
+                || (self.chat_widget.composer_text_with_pending().is_empty()
+                    && (previous_agent_shortcut_matches(key, legacy)
+                        || next_agent_shortcut_matches(key, legacy))))
     }
 
     pub(super) fn should_recover_vim_insert_escape(
@@ -53,6 +77,11 @@ impl App {
         } else {
             self.chat_widget.no_modal_or_popup_active()
                 && self.chat_widget.should_handle_vim_insert_escape(escape)
+                && self.focused_document().is_none_or(|doc| {
+                    doc.path_actions
+                        .desktop_key(key_event.code.into(), &self.keymap)
+                        .is_none()
+                })
         };
         // Legacy terminals encode Alt+character and Escape+character identically. Active
         // bindings and either stroke of a chord win; inactive bindings do not consume input.
@@ -65,24 +94,23 @@ impl App {
             && matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat)
             && (key_event.modifiers == KeyModifiers::ALT
                 || key_event.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT))
-            // ChatWidget's fixed image-paste shortcut is not in the configurable keymap.
-            && !(!overview_owns_input
-                && key_event.kind == KeyEventKind::Press
-                && matches!(key_event.code, KeyCode::Char('v' | 'V')))
-            // Empty-draft agent navigation also has fixed legacy-terminal fallbacks.
-            && !(!overview_owns_input
-                && self.chat_widget.composer_text_with_pending().is_empty()
-                && (previous_agent_shortcut_matches(key_event, /*allow_word_motion_fallback*/ true)
-                    || next_agent_shortcut_matches(key_event, /*allow_word_motion_fallback*/ true)))
+            && !self.fixed_composer_shortcut(key_event)
             && !self.keymap.has_single_binding(key_event, active_contexts)
-            && !matches!(
-                self.key_chord_matcher.clone().advance(
-                    key_event,
-                    &self.keymap.chords,
-                    active_contexts),
-                crate::keymap::KeyChordMatch::Pending(_)
-                    | crate::keymap::KeyChordMatch::Completed(_)
-            )
+            && match self.key_chord_matcher.clone().advance(
+                key_event,
+                &self.keymap.chords,
+                active_contexts,
+            ) {
+                // Only an otherwise unused prefix can fall back to Escape. Once a
+                // chord has started, consume its suffix even if no panes are open.
+                KeyChordMatch::Pending(prefix) => {
+                    self.inactive_pane_prefix(prefix, active_contexts)
+                }
+                KeyChordMatch::Completed(_) => false,
+                KeyChordMatch::PassThrough | KeyChordMatch::Cancelled | KeyChordMatch::Ignored => {
+                    true
+                }
+            }
     }
 
     pub(super) fn route_key_chord_event(
@@ -218,6 +246,14 @@ impl App {
         let matched = self
             .key_chord_matcher
             .advance(key_event, &self.keymap.chords, contexts);
+        if let KeyChordMatch::Pending(prefix) = matched
+            && self.inactive_pane_prefix(prefix, contexts)
+            && (self.fixed_composer_shortcut(key_event)
+                || self.transcript_view.owns_interaction_key(key_event))
+        {
+            self.cancel_pending_key_chord();
+            return Some(key_event);
+        }
         let pending = self.key_chord_matcher.is_pending();
         if pending != was_pending {
             self.chat_widget.set_key_chord_pending(pending);
@@ -424,7 +460,7 @@ impl App {
                 && !contexts.contains(KeymapContext::List)
                 && !self
                     .displayed_docked_agent()
-                    .is_some_and(|(_, agent)| self.threads.agent_navigation.is_parent_owned(agent))
+                    .is_some_and(|(_, agent)| self.agents().is_parent_owned(agent))
             {
                 contexts.with_chat_scroll()
             } else {
@@ -442,7 +478,8 @@ impl App {
     }
 
     pub(super) fn voice_toggle_pressed(&self, key: KeyEvent) -> bool {
-        key.kind == KeyEventKind::Press
+        !self.chat_widget.cloud_connection_pending()
+            && key.kind == KeyEventKind::Press
             && self
                 .active_keymap_contexts()
                 .contains_action(crate::keymap::KeymapActionId {
@@ -542,6 +579,9 @@ impl App {
             .pause_clock();
         self.chat_widget
             .set_external_editor_state(ExternalEditorState::Requested);
+        if self.chat_widget.cloud_connection_pending() {
+            return tui.frame_requester().schedule_frame();
+        }
         self.chat_widget.set_footer_hint_override(Some(vec![(
             EXTERNAL_EDITOR_HINT.to_string(),
             String::new(),
@@ -552,6 +592,9 @@ impl App {
     pub(super) fn reset_external_editor_state(&mut self, tui: &mut tui::Tui) {
         self.chat_widget
             .set_external_editor_state(ExternalEditorState::Closed);
+        if self.chat_widget.cloud_connection_pending() {
+            return tui.frame_requester().schedule_frame();
+        }
         self.chat_widget.set_footer_hint_override(/*items*/ None);
         tui.frame_requester().schedule_frame();
     }
@@ -597,6 +640,8 @@ impl App {
     ) {
         let activation_key = self.routed_key_activation.take();
         if self.overlay.is_none()
+            && !self.workspace_center_owns_input()
+            && !self.keymap.app.open_agents.is_pressed(key_event)
             && self.chat_widget.cloud_submission_pending()
             && self.chat_widget.handle_startup_submission_key(key_event)
         {
@@ -604,6 +649,42 @@ impl App {
         }
         if self.chat_widget.fork_in_progress {
             return;
+        }
+        if self.chat_widget.cloud_connection_pending()
+            && !self.workspace_center_owns_input()
+            && !self.chat_widget.has_active_view()
+            && self.overlay.is_none()
+        {
+            let pressed = key_event.kind == KeyEventKind::Press;
+            if pressed && crate::key_hint::ctrl(KeyCode::Char('c')).is_press(key_event) {
+                self.cancel_pending_key_chord();
+                if self.chat_widget.cancel_cloud_handoff_input()
+                    == crate::bottom_pane::CancellationEvent::NotHandled
+                    && self.chat_widget.no_modal_or_popup_active()
+                {
+                    self.app_event_tx
+                        .send(AppEvent::Exit(ExitMode::ShutdownFirst));
+                }
+                return;
+            }
+            if pressed
+                && self.chat_widget.no_modal_or_popup_active()
+                && !self.chat_widget.should_handle_vim_insert_escape(key_event)
+                && (crate::key_hint::plain(KeyCode::Esc).is_press(key_event)
+                    || self.keymap.app.open_agents.is_pressed(key_event))
+            {
+                return self.open_agents_overview(app_server);
+            }
+            if self.keymap.app.open_external_editor.is_pressed(key_event)
+                && self.chat_widget.can_launch_external_editor()
+                && self.chat_widget.external_editor_state() == ExternalEditorState::Closed
+            {
+                return self.request_external_editor_launch(tui);
+            }
+            // The connecting widget restricts input to editing the draft.
+            let widget = &mut self.chat_widget;
+            let action = widget.handle_key_event_with_activation_key(key_event, activation_key);
+            return self.handle_widget_key_action(tui, action);
         }
         if key_event.code == KeyCode::Esc
             && key_event.modifiers.is_empty()
@@ -868,7 +949,10 @@ impl App {
                 .chat_widget
                 .blocked_thread_command_center_key_pressed(key_event)
             {
-                self.open_agents_overview(app_server);
+                self.open_agents_overview_from_key(
+                    app_server,
+                    crate::key_hint::KeyBinding::from_event(key_event),
+                );
                 return;
             }
             if self.chat_widget.is_read_only_view() {

@@ -53,6 +53,10 @@ pub(crate) struct ApprovalStore {
 }
 
 impl ApprovalStore {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     pub fn get<K>(&self, key: &K) -> Option<ReviewDecision>
     where
         K: Serialize,
@@ -347,14 +351,6 @@ pub(crate) trait Approvable<Req> {
     /// selection. Most tools use the ambient sandbox policy unchanged.
     fn sandbox_permissions(&self, _req: &Req) -> SandboxPermissions {
         SandboxPermissions::UseDefault
-    }
-
-    fn should_bypass_approval(&self, policy: AskForApproval, already_approved: bool) -> bool {
-        if already_approved {
-            // We do not ask one more time
-            return true;
-        }
-        matches!(policy, AskForApproval::Never)
     }
 
     /// Return `Some(_)` to specify a custom exec approval requirement, or `None`

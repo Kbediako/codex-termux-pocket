@@ -1,7 +1,6 @@
 use codex_login::AuthOwner;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use crate::compact_retained_tool_outputs::is_retained_tool_output;
 use crate::session::FileAudioDurations;
@@ -9,6 +8,7 @@ use crate::session::FileAudioDurations;
 use crate::Prompt;
 use crate::client::ModelClientSession;
 use crate::client::ResponsesHttpExecutor;
+use crate::client::ResponsesTurnState;
 use crate::client::SamplingOptions;
 use crate::client_common::ResponseEvent;
 use crate::client_common::SamplingEvent;
@@ -36,6 +36,7 @@ use crate::responses_metadata::CompactionTurnMetadata;
 use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_response_stream_error;
+use crate::responses_retry::terminal_error_event;
 use crate::session::RequestEffortUsage;
 use crate::session::SamplingInterrupt;
 use crate::session::session::Session;
@@ -288,9 +289,10 @@ async fn run_remote_compact_task_inner(
             sess.track_turn_codex_error(turn_context, &err);
             // Pre-turn failures are reported by run_turn after preserving the incoming prompt.
             if !matches!(phase, CompactionPhase::PreTurn) {
-                let event = EventMsg::Error(
-                    err.to_error_event(Some("Error running remote compact task".to_string())),
-                );
+                let event = EventMsg::Error(terminal_error_event(
+                    &err,
+                    Some("Error running remote compact task".to_string()),
+                ));
                 sess.send_event(turn_context, event).await;
             }
             Err(err)
@@ -323,10 +325,10 @@ async fn run_remote_compaction_request_v2(
                 .await;
             let trace = InferenceTraceContext::disabled();
             // Replay the routing token without letting this request change foreground routing.
-            let turn_state = Arc::new(turn_state.clone().map(OnceLock::from).unwrap_or_default());
+            let mut turn_state = ResponsesTurnState::new(auth_owner.clone(), turn_state.clone());
             let http_executor = ResponsesHttpExecutor::new(&sess.services.model_client);
             let send = http_executor.stream_responses_http(
-                &turn_state,
+                &mut turn_state,
                 auth_owner.clone(),
                 /*event_sender*/ None,
                 prompt,

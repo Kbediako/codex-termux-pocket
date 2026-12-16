@@ -2096,6 +2096,7 @@ pub enum CodexErrorInfo {
     ApiKeySpendLimitExceeded,
     ProjectSpendLimitExceeded,
     OrganizationSpendLimitExceeded,
+    GatewaySpendLimitExceeded,
     RateLimitExceeded,
     FlexUnavailable,
     ServerOverloaded,
@@ -2146,6 +2147,7 @@ impl CodexErrorInfo {
                 | Self::ApiKeySpendLimitExceeded
                 | Self::ProjectSpendLimitExceeded
                 | Self::OrganizationSpendLimitExceeded
+                | Self::GatewaySpendLimitExceeded
         )
     }
 
@@ -2159,6 +2161,7 @@ impl CodexErrorInfo {
             | Self::ApiKeySpendLimitExceeded
             | Self::ProjectSpendLimitExceeded
             | Self::OrganizationSpendLimitExceeded
+            | Self::GatewaySpendLimitExceeded
             | Self::RateLimitExceeded
             | Self::FlexUnavailable
             | Self::ServerOverloaded
@@ -6162,6 +6165,7 @@ mod tests {
             item: TurnItem::CommandExecution(CommandExecutionItem {
                 model_context: None,
                 sandbox_type: None,
+                executor_environment_id: None,
                 id: "exec-1".into(),
                 plugin_id: Some("sample@openai-curated".into()),
                 script_path: Some("scripts/run.py".into()),
@@ -6188,6 +6192,7 @@ mod tests {
             item: TurnItem::CommandExecution(CommandExecutionItem {
                 model_context: None,
                 sandbox_type: None,
+                executor_environment_id: None,
                 id: "exec-1".into(),
                 plugin_id: Some("sample@openai-curated".into()),
                 script_path: Some("scripts/run.py".into()),

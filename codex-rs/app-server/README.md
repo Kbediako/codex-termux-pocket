@@ -54,6 +54,16 @@ path lookup, so an external rename can replace a real directory between
 operations. After a lost response, retrying can create a second directory.
 Clients may fall back when the host explicitly rejects the method as unknown.
 
+# Rejoining a running thread
+
+After a successful `thread/resume`, app-server sends the reconnecting client an
+`item/started` for each unfinished item in the current turn missing from the response.
+These notifications arrive before new live events and include streamed assistant text
+and the latest 20,000 characters of command output.
+
+Replay is best effort. If a command is still running after its turn ends, you may
+receive output or `item/completed` for it without seeing `item/started` first.
+
 # Thread memory summary (experimental)
 
 `thread/memory/read` takes `{threadId}` for a loaded thread and returns
@@ -175,11 +185,11 @@ reason to distinguish shutdown from other invalid requests.
 
 # Thread read state (experimental)
 
-Local durable ordinary user threads expose a `readState` on the
+Local durable user threads and agent-created chats (`agent_created_thread`) expose a `readState` on the
 `thread/read` response. `thread/list` returns `readStates`, a map from eligible
 thread IDs on the returned page to their receipts. Null (or absent on older servers)
 means durable read state is unavailable; a missing map entry means that row is
-ineligible. Ephemeral, not-yet-persisted, service and product-owned threads are
+ineligible. Ephemeral, not-yet-persisted, service and other product-owned threads are
 ineligible. Shared `Thread` objects, including search and lifecycle responses,
 carry no receipts. After start, resume or fork, use `thread/read` to obtain the
 current receipt.
@@ -218,9 +228,9 @@ Refresh the list after reconnecting to recover changes missed while disconnected
 
 # Deferred images (experimental)
 
-Clients with `experimentalApi` can set `deferImages: true` on
-`thread/items/list` or paginated `thread/turns/list` summaries. An `imageRef` can
-replace an inline `url` or `result`. Images stay inline on NFS.
+Clients with `experimentalApi` can set `deferImages: true` on `thread/items/list`,
+`thread/items/read`, or paginated `thread/turns/list` summaries. An `imageRef`
+can replace an inline `url` or `result`. Images stay inline on NFS.
 Omitting the flag or sending `false` keeps the usual inline response.
 File IDs, remote URLs and local paths stay unchanged.
 
@@ -310,12 +320,20 @@ Use `thread/metadata/update` for later changes. This preference does not select
 
 With `experimentalApi`, a client preparing a thread for later use can pass
 `daybreakProgramPropagationEnrolled: false` to `thread/start` to opt that root
-out of Daybreak propagation. A managed requirement to enable propagation takes
-precedence. Omitted, null, or true uses the configured enrollment rule.
+out of the propagation experiment. A managed requirement to enable propagation
+takes precedence. Omitted, null, or true uses the configured enrollment rule.
 `thread.daybreakProgramPropagationEnrolled` reports actual enrollment for the
 live thread, including in the start response and `thread/started` notification.
 Stored metadata alone yields null. Reusing the same live session preserves its
 enrollment. Starting a new session from storage yields false.
+
+With `daybreak_program_propagation` enabled, automatic goal turns use the
+thread’s current `daybreakEnabled` setting regardless of enrollment, including
+after a restart. If the model requires Daybreak, the turn uses it without
+changing the thread setting. Otherwise, the server selects the program when
+the setting is unset. Native subagents inherit the choice used by the goal
+turn that spawned them. The original turn’s `cyberAccessProgram` does not
+carry over to later goal turns.
 
 # Application network policy
 
@@ -381,6 +399,23 @@ App-server does not persist this selection.
 discovery finds no project-root marker, Git checkout, or project-local `.codex`
 directory. Starting a task there does not preapprove project configuration added
 later. Existing trust decisions and permission checks for projects are unchanged.
+
+## Isolated dynamic tools (experimental)
+
+For a fresh reviewer, send `thread/start` with `isolatedDynamicTools: true`,
+`ephemeral: true`, `environments: []`, explicit `baseInstructions` and
+`developerInstructions`, and only standalone functions in `dynamicTools`.
+Omit capability roots. Configured prompt files must load normally, but their
+contents and local instructions stay out of the thread's model context.
+It does not grant project trust. Startup fails if a local setting disables
+managed hooks or a required hook cannot run.
+
+The thread keeps its tools and managed hooks for its lifetime. Start a fresh
+thread for each review so it picks up changes to managed hooks.
+Wait for `isolatedDynamicTools: true` in the response before sending evidence
+through `turn/start`. These threads reject `review/start` because it launches a delegate.
+They also reject `thread/resume`, including a rollout path that names the live thread.
+Older servers may ignore the request field.
 
 # Review delivery
 
@@ -569,6 +604,21 @@ refuses to initialize a session on this device, even with a remote executor.
 This blocks `thread/start` and `thread/resume` for unloaded threads. Clients
 can still display saved history with `thread/read` and `includeTurns: true`.
 The startup check does not revoke sessions that are already loaded.
+
+## Workspace announcements
+
+`configRequirements/read` returns the effective `[[workspace_announcements]]`
+entries from managed requirements in `requirements.workspaceAnnouncements`.
+Each entry has a stable `id` and a `message`. The list preserves file order.
+Treat a missing or null list as no configured announcements.
+
+Admins can set `title` and `button_label` independently in `requirements.toml`.
+The response exposes them as `title` and `buttonLabel`. Use the client's default
+text for each missing or null field. `buttonLabel` only sets the text of the
+dismiss button, not its action.
+
+`message` can contain up to 500 Unicode characters. `title` and `button_label`
+can each contain up to 100. All three must be nonblank when provided.
 
 ## Model provider admission
 
@@ -912,8 +962,8 @@ process control and custom output caps do not apply to MXC.
 
 ### Gateway OAuth sign-in
 
-A provider can obtain its gateway token through browser OAuth or a credential
-export command. Clients with a gateway sign-in UI set
+A provider can obtain its gateway token through browser sign-in, device
+authorization, or a credential export command. Clients with a gateway sign-in UI set
 `initialize.capabilities.explicitGatewayOauth: true`, complete initialization, and
 successfully call `account/gatewayOAuth/read` before sending authenticated requests,
 including startup `model/list` and inference requests. Repeat this probe on each
@@ -944,11 +994,18 @@ access and reject HTTP redirects. After an inference HTTP 401 or a rejected
 WebSocket upgrade with status 401, Codex clears the cached export and reruns
 the command once for the retry.
 
-Clients that omit the capability or set it to `false`, including the TUI, retain
-automatic browser authorization after initialization. Startup credential reads
+Clients that omit the capability or set it to `false`, including the TUI, allow
+automatic browser authorization after initialization. If the provider supports
+device authorization and the app-server environment prefers it, the request
+fails immediately with sign-in instructions instead. Startup credential reads
 cannot open a browser before initialization. Explicit opt-in is shared by gateway
 managers using the same home and network configuration within the process and
 cannot be undone by a later connection that omits the capability.
+
+To recover in the TUI, start `codex` with the same provider, sign in, and retry
+the request. If sign-in doesn't start for `[model_providers.<id>.gateway_oauth]`,
+run `codex --no-daemon`. This lets Codex open a browser available to the current
+terminal even when the shared daemon is headless.
 
 - `account/gatewayOAuth/read` returns the selected `providerId`,
   `providerName`, `required`, `supportsDeviceAuth`, `status`, and `error`. `required` indicates that this
@@ -1114,6 +1171,15 @@ whether the cap has been reached. Both rolling windows stay null.
 ChatGPT spend controls also carry `unit` (`"credit"` or `"usd"`). When an
 older server omits it, clients should assume `"credit"`.
 
+# Gateway spend-limit errors
+
+When a gateway rejects inference with HTTP 429, `error.type: "usage_limit_reached"`
+and `error.code: "spend_limit_reached"`, the turn fails without retrying.
+The `error` notification and the failed turn both carry
+`codexErrorInfo: "gatewaySpendLimitExceeded"`. Display the supplied `TurnError.message`
+as plain text so users see the gateway's instructions. Codex supplies a default
+message when the gateway omits its message or sends only whitespace.
+
 # Item history anchors
 
 Live notifications and turn history return the same `ThreadItem`. Each item has
@@ -1136,7 +1202,8 @@ pages with the returned opaque string `nextCursor`; response fields and
 `backwardsCursor` semantics are unchanged.
 
 Experimental clients can request `"deferOutput": {"commandExecution": true, "mcpToolCall": true}`
-with a `turnId`. Each option applies independently to items with a recorded
+on `thread/items/list` with a `turnId` or on `thread/items/read`. These options
+can be combined with `deferImages`. Each applies independently to items with a recorded
 completion time and defaults to false. The server ignores unknown options.
 
 - `commandExecution` returns `item.aggregatedOutput: null` for a successful command with
@@ -1149,17 +1216,33 @@ completion time and defaults to false. The server ignores unknown options.
   The built-in `codex_app` server also keeps its results inline because Desktop
   renders those calls as native tools, including terminal reads.
 
-Both forms set `outputDeferred: true`. Use `thread/items/read` with the turn
-and item ID to retrieve the saved output. For MCP results over the 64 KiB
-history limit, this returns the bounded preview saved at completion.
+Both forms set `outputDeferred: true`. To retrieve the saved output, call
+`thread/items/read` with the turn and item IDs and omit `deferOutput`.
+For MCP results over the 64 KiB history limit, this returns the bounded
+preview saved at completion.
 
-## Workspace switching (experimental)
+## Saved accounts and workspace switching (experimental)
 
-For a managed ChatGPT login, `accountSession/list` returns an opaque
-`sessionId` for that login and its selected workspace. Set
-`refreshWorkspaceMetadata` to fetch the user's memberships.
+The `accountSession/list`, `accountSession/add`, and `accountSession/switch` methods require the connection's `experimentalApi`
+capability. This capability is independent of a client's feature rollout policy.
+Clients must enforce that policy at their request dispatch boundary as well as in
+their UI; the app-server does not evaluate a desktop rollout gate. Other clients
+that explicitly enable experimental APIs can call these methods subject to the
+same authentication, membership, and account-policy checks.
 
-Call `accountSession/switch` with that `sessionId` and the target workspace's
+For managed ChatGPT logins, `accountSession/list` returns opaque `sessionId`
+values, display metadata, the selected workspace for each saved user, and
+`activeSessionId`. Set `refreshWorkspaceMetadata` to fetch the active user's memberships.
+The server does not yet advertise the complete saved-account management contract.
+API-key auth, external auth and signed-out sessions cannot add a login.
+
+Call `accountSession/add` with `{}` to authorize a
+second user in the browser while keeping the current user active. The response
+contains `loginId` and `authUrl`; correlate `account/login/completed` with that
+login ID and check `success` before refreshing the list. Add never switches users; `switchToAddedAccount: true` is rejected. Duplicate and third users
+are rejected; delayed callbacks cannot replace a fresh sign-in of their initiator.
+
+Switching is still limited to the active login. Call `accountSession/switch` with its `sessionId` and the target workspace's
 `accountId`. Core checks the membership, stops loaded threads, exchanges the
 session token and validates the new workspace's routing. Clients receive
 `thread/closed` for unloaded threads and `account/updated` after a successful
@@ -1175,6 +1258,20 @@ that URL and wait for `account/login/completed`. The browser can reuse an
 existing SSO session. Core accepts the callback only for the requesting login
 and target workspace. Cancel through `account/login/cancel` to keep the current
 workspace. Government workspaces require a separate sign-in.
+
+Ordinary `account/logout` signs out all logins.
+
+Desktop publishes `chatgpt_account_switching` for the active user through
+`experimentalFeature/enablement/set`. Core writes the original credential
+format until a second managed ChatGPT login is added. The active credential
+stays at the root and the other login goes in `other_sessions`.
+
+An explicit false hides the second login. The next desktop sign-in or refresh
+writes only the active credential. A standalone CLI refresh preserves both.
+Older clients can read the active credential and may discard the second login
+on refresh. API key sign-in replaces the record. Full logout removes both
+logins even with switching disabled. Export only the active credential to
+another host.
 
 # Model provider configuration
 

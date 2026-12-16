@@ -1,8 +1,6 @@
 //! In-process Linux sandbox primitives: `no_new_privs` and seccomp.
 //!
-//! Filesystem restrictions are enforced by bubblewrap in `linux_run_main`.
-//! The legacy Landlock filesystem implementation is retained here, but the
-//! helper rejects legacy mode for filesystem-restricted policies.
+//! Linux uses bubblewrap. Termux also has a global read-only Landlock policy.
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::CString;
@@ -14,12 +12,10 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use codex_network_proxy::ManagedNetworkSandboxContext;
-use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::error::SandboxErr;
 use codex_protocol::protocol::FileSystemSandboxPolicy;
 use codex_protocol::protocol::NetworkSandboxPolicy;
-use codex_utils_absolute_path::AbsolutePathBuf;
 
 use landlock::ABI;
 #[allow(unused_imports)]
@@ -41,20 +37,10 @@ use seccompiler::SeccompRule;
 use seccompiler::TargetArch;
 use seccompiler::apply_filter;
 
-/// Apply sandbox policies inside this thread so only the child inherits
-/// them, not the entire CLI process.
-///
-/// This function is responsible for:
-/// - enabling `PR_SET_NO_NEW_PRIVS` when restrictions apply, and
-/// - installing seccomp restrictions for network isolation and VM sockets.
-///
-/// Filesystem restrictions are normally handled by bubblewrap. The legacy
-/// Landlock implementation is only selected by `apply_landlock_fs`.
-pub(crate) fn apply_sandbox_policies_to_current_thread(
+/// Apply the seccomp filter for this thread and its children.
+pub(crate) fn apply_seccomp_to_current_thread(
     file_system_sandbox_policy: &FileSystemSandboxPolicy,
     network_sandbox_policy: NetworkSandboxPolicy,
-    cwd: &Path,
-    apply_landlock_fs: bool,
     managed_network: Option<&ManagedNetworkSandboxContext>,
     proxy_routing: Option<ProxyRouting>,
 ) -> Result<()> {
@@ -72,34 +58,10 @@ pub(crate) fn apply_sandbox_policies_to_current_thread(
             .then_some(NetworkSeccompMode::VmSocketRestricted)
     });
 
-    // `PR_SET_NO_NEW_PRIVS` is required for seccomp, but it also prevents
-    // setuid privilege elevation. Many `bwrap` deployments rely on setuid, so
-    // we avoid this unless we need seccomp or we are explicitly using the
-    // legacy Landlock filesystem pipeline.
-    if network_seccomp_mode.is_some()
-        || (apply_landlock_fs && !file_system_sandbox_policy.has_full_disk_write_access())
-    {
-        set_no_new_privs()?;
-    }
-
     if let Some(mode) = network_seccomp_mode {
+        // Seccomp requires no_new_privs. Setting it also disables setuid privilege elevation.
+        set_no_new_privs()?;
         install_network_seccomp_filter_on_current_thread(mode, managed_network)?;
-    }
-
-    if apply_landlock_fs && !file_system_sandbox_policy.has_full_disk_write_access() {
-        if !file_system_sandbox_policy.has_full_disk_read_access() {
-            return Err(CodexErr::UnsupportedOperation(
-                "Restricted read-only access is not supported by the legacy Linux Landlock filesystem backend."
-                    .to_string(),
-            ));
-        }
-
-        let writable_roots = file_system_sandbox_policy
-            .get_writable_roots_with_cwd(cwd)
-            .into_iter()
-            .map(|writable_root| writable_root.root)
-            .collect();
-        install_filesystem_landlock_rules_on_current_thread(writable_roots)?;
     }
 
     Ok(())
@@ -150,47 +112,19 @@ fn set_no_new_privs() -> Result<()> {
     Ok(())
 }
 
-/// Installs Landlock file-system rules on the current thread allowing read
-/// access to the entire file-system while restricting write access to
-/// `/dev/null` and the provided list of `writable_roots`.
-///
-/// # Errors
-/// Returns [`CodexErr::Sandbox`] variants when the ruleset fails to apply.
-///
-/// Retained for the legacy pipeline. The helper currently rejects legacy mode
-/// for filesystem-restricted policies, so filesystem sandboxing uses bubblewrap.
-fn install_filesystem_landlock_rules_on_current_thread(
-    writable_roots: Vec<AbsolutePathBuf>,
-) -> Result<()> {
+/// Admit only readable Android roots and the conventional /dev/null sink.
+pub(super) fn install_termux_landlock() -> Result<()> {
     let abi = ABI::V5;
     let access_rw = AccessFs::from_all(abi);
-    let access_ro = AccessFs::from_read(abi);
-
-    let readable_roots = legacy_readable_roots();
-    let mut ruleset = Ruleset::default()
+    let ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
-        .handle_access(access_rw)?
-        .create()?
-        .add_rules(landlock::path_beneath_rules(&["/dev/null"], access_rw))?;
-
-    if !writable_roots.is_empty() {
-        ruleset = ruleset.add_rules(landlock::path_beneath_rules(&writable_roots, access_rw))?;
-    }
-
-    if is_termux_environment() {
-        return install_termux_read_rules_and_restrict(ruleset, &readable_roots, abi);
-    }
-
-    let status = ruleset
-        .add_rules(landlock::path_beneath_rules(&readable_roots, access_ro))?
-        .set_no_new_privs(true)
-        .restrict_self()?;
-
-    if status.ruleset == landlock::RulesetStatus::NotEnforced {
-        return Err(CodexErr::Sandbox(SandboxErr::LandlockRestrict));
-    }
-
-    Ok(())
+        .handle_access(access_rw)
+        .map_err(std::io::Error::other)?
+        .create()
+        .map_err(std::io::Error::other)?
+        .add_rules(landlock::path_beneath_rules(&["/dev/null"], access_rw))
+        .map_err(std::io::Error::other)?;
+    install_termux_read_rules_and_restrict(ruleset, &legacy_readable_roots(), abi)
 }
 
 #[repr(C)]
@@ -207,7 +141,7 @@ const LANDLOCK_RULE_PATH_BENEATH: libc::c_int = 1;
 /// `O_PATH` but denies the `fstat()` compatibility probe performed by
 /// landlock 0.4.x. The kernel only needs the live `O_PATH` descriptor.
 ///
-/// Writable roots and `/dev/null` still go through the crate's normal
+/// The rule for `/dev/null` still goes through the crate's normal
 /// compatibility checks before this function receives the ruleset.
 fn install_termux_read_rules_and_restrict(
     ruleset: RulesetCreated,
@@ -216,13 +150,13 @@ fn install_termux_read_rules_and_restrict(
 ) -> Result<()> {
     let effective_abi = current_landlock_abi(requested_abi)?;
     if effective_abi == ABI::Unsupported {
-        return Err(CodexErr::Sandbox(SandboxErr::LandlockRestrict));
+        return Err(std::io::Error::other("Landlock is unsupported").into());
     }
     let allowed_access = termux_read_access_mask(requested_abi, effective_abi);
 
     let ruleset_fd: Option<OwnedFd> = ruleset.into();
     let Some(ruleset_fd) = ruleset_fd else {
-        return Err(CodexErr::Sandbox(SandboxErr::LandlockRestrict));
+        return Err(std::io::Error::other("missing Landlock ruleset descriptor").into());
     };
 
     let mut added_rules = 0usize;
@@ -263,7 +197,7 @@ fn install_termux_read_rules_and_restrict(
     }
 
     if added_rules == 0 {
-        return Err(CodexErr::Sandbox(SandboxErr::LandlockRestrict));
+        return Err(std::io::Error::other("no readable Termux roots").into());
     }
 
     set_no_new_privs()?;
@@ -317,12 +251,6 @@ fn termux_read_access_mask(requested_abi: ABI, kernel_abi: ABI) -> u64 {
 fn legacy_readable_roots() -> Vec<PathBuf> {
     let prefix = std::env::var_os("PREFIX").map(PathBuf::from);
     legacy_readable_roots_for_prefix(prefix.as_deref())
-}
-
-fn is_termux_environment() -> bool {
-    std::env::var_os("PREFIX")
-        .as_deref()
-        .is_some_and(|prefix| is_termux_prefix(Path::new(prefix)))
 }
 
 fn open_path_for_landlock(path: &Path) -> std::io::Result<OwnedFd> {

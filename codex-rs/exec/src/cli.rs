@@ -1,3 +1,4 @@
+use crate::launch_flags::ExecLaunchFlags;
 use clap::Args;
 use clap::FromArgMatches;
 use clap::Parser;
@@ -16,6 +17,9 @@ use std::path::PathBuf;
     override_usage = "codex exec [OPTIONS] [PROMPT]\n       codex exec [OPTIONS] <COMMAND> [ARGS]"
 )]
 pub struct Cli {
+    #[command(flatten)]
+    pub(crate) launch_flags: ExecLaunchFlags,
+
     /// Action to perform. If omitted, runs a new non-interactive session.
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -229,7 +233,9 @@ pub struct ForkArgs {
     )]
     pub images: Vec<PathBuf>,
 
-    /// Optional prompt to send after forking. If `-` is used, read from stdin.
+    /// Optional prompt to send after forking. Use `-` to read the prompt from stdin.
+    /// With an explicit prompt, piped stdin is appended as a `<stdin>` block.
+    /// If you open a pipe, close it before waiting for output.
     #[arg(value_name = "PROMPT", value_hint = clap::ValueHint::Other)]
     pub prompt: Option<String>,
 }
@@ -261,7 +267,9 @@ struct ResumeArgsRaw {
     )]
     images: Vec<PathBuf>,
 
-    /// Prompt to send after resuming the session. If `-` is used, read from stdin.
+    /// Prompt to send after resuming. If omitted or `-`, read the prompt from stdin.
+    /// With an explicit prompt, piped stdin is appended as a `<stdin>` block.
+    /// If you open a pipe, close it before waiting for output.
     #[arg(value_name = "PROMPT", value_hint = clap::ValueHint::Other)]
     prompt: Option<String>,
 }
@@ -281,7 +289,9 @@ pub struct ResumeArgs {
     /// Optional image(s) to attach to the prompt sent after resuming.
     pub images: Vec<PathBuf>,
 
-    /// Prompt to send after resuming the session. If `-` is used, read from stdin.
+    /// Prompt to send after resuming. If omitted or `-`, read the prompt from stdin.
+    /// With an explicit prompt, piped stdin is appended as a `<stdin>` block.
+    /// If you open a pipe, close it before waiting for output.
     pub prompt: Option<String>,
 }
 

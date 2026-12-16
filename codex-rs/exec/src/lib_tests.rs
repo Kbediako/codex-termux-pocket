@@ -266,6 +266,26 @@ fn lagged_event_warning_message_is_explicit() {
 }
 
 #[test]
+fn goal_updates_take_effect_in_turn_completion_order() {
+    let mut goal = GoalUpdates::default();
+    goal.update(Some("first"), ThreadGoalStatus::Active);
+    goal.update(Some("second"), ThreadGoalStatus::Complete);
+
+    goal.complete_turn("first");
+    assert!(goal.active);
+    // A stop notification can also arrive while waiting for the next turn.
+    goal.update(Some("first"), ThreadGoalStatus::BudgetLimited);
+    assert!(!goal.active);
+    goal.update(Some("first"), ThreadGoalStatus::Active);
+    assert!(goal.active);
+    goal.complete_turn("second");
+    assert!(!goal.active);
+    // A prompt submitted after an automatic resume turn inherits its result.
+    goal.complete_turn("prompt");
+    assert!(!goal.active);
+}
+
+#[test]
 fn runtime_warnings_are_filtered_to_the_primary_thread() {
     let primary_thread_id = "thread-1";
     let turn_id = "turn-1";
@@ -898,6 +918,7 @@ fn session_configured_from_thread_response_preserves_parent_thread_id() {
 
 fn sample_thread_start_response() -> ThreadStartResponse {
     ThreadStartResponse {
+        isolated_dynamic_tools: false,
         disabled_plugin_ids: Vec::new(),
         thread: codex_app_server_protocol::Thread {
             originator: None,

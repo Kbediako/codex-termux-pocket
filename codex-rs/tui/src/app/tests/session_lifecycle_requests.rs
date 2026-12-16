@@ -1,5 +1,7 @@
 #[path = "archived_thread_tests.rs"]
 mod archived_thread_tests;
+#[path = "cloud_rows_tests.rs"]
+mod cloud_rows;
 
 use super::realtime_requests::test_agent_message;
 use super::realtime_requests::test_user_message;
@@ -625,6 +627,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
         MissingAdmission,
         PersistentEmpty,
         FinishedLive,
+        DelayedLive(usize),
         BeforeDelta,
         MissingLive,
         AmbiguousInterruption,
@@ -648,7 +651,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
     const OFFLINE_PREFIX: &str = "Finish";
     const LONGER: &str = "Finished before sleep and after";
     use HistoryCase::*;
-    for ((case, partial, wider, started_user), local_interrupt) in [
+    for ((case, partial, wider, started_user), local_interrupt, terminal_window) in [
         Unchanged,
         SwitchThread,
         Changed,
@@ -663,6 +666,9 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
         MissingAdmission,
         PersistentEmpty,
         FinishedLive,
+        // Complete between attachments or on the last scheduled sample.
+        DelayedLive(/*running_reads*/ 21),
+        DelayedLive(/*running_reads*/ 23),
         BeforeDelta,
         MissingLive,
         AmbiguousInterruption,
@@ -691,16 +697,19 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
     ])
     .map(|case| (case, false))
     .chain([((Interrupted(None), false, false, false), true)])
+    .map(|(case, interrupt)| (case, interrupt, false))
+    .chain([((FinishedLive, false, true, false), false, true)])
     {
         let destination = (case == SwitchThread).then(ThreadId::new);
         let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
         let id = ThreadId::new();
         app.app_server_target = AppServerTarget::Cloud;
-        if case == ScanLimit {
+        let owned_window = wider && !terminal_window;
+        if case == ScanLimit || terminal_window {
             app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
         }
         let long_steer = matches!(case, LongSteer(_));
-        if partial || wider || long_steer {
+        if partial || owned_window || long_steer {
             app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
         }
         let long_fragment = matches!(case, ScopedFragment | HiddenCompletion);
@@ -719,8 +728,10 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
         let early_prompt = test_user_message("early-prompt", opening);
         let early_reply = test_agent_message("early-reply", "Checking");
         let ended = partial && !wider && case == FinishedLive;
-        let gap = case == FinishedLive && !partial;
-        let live = interrupted || matches!(case, FinishedLive | BeforeDelta | MissingLive);
+        let delayed = matches!(case, DelayedLive(_));
+        let gap = (case == FinishedLive || delayed) && !partial;
+        let live =
+            interrupted || delayed || matches!(case, FinishedLive | BeforeDelta | MissingLive);
         let status = if interrupted || long_steer {
             TurnStatus::Interrupted
         } else {
@@ -785,6 +796,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
         let reply = test_agent_message("live-reply", prefix);
         let question = test_user_message("live-prompt", "Can we ship?");
         let mut tui = crate::tui::test_support::make_test_tui()?;
+        tui.set_alt_screen_enabled(/*enabled*/ !terminal_window);
         tui.set_owned_screen(/*owned*/ gap && wider)?;
         if live {
             // Startup also requests background terminals, outside this recovery mock.
@@ -819,6 +831,12 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
             if case == BeforeDelta {
                 // Only the prompt was observed before the stream disappeared.
                 notifications.truncate(2);
+            } else if delayed {
+                notifications.pop();
+                if case == DelayedLive(/*running_reads*/ 23) {
+                    let delta = agent_message_delta_notification(id, "missed", "tail", "Later");
+                    notifications.push(delta);
+                }
             } else if offline {
                 // The interruption is first observed in history after reconnecting.
                 notifications.pop();
@@ -953,7 +971,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
         assert!(app.chat_widget.thread_stream_disconnected);
         let command = commands.recv().await.unwrap();
         let codex_app_server_client::CloudOperation::ResumeDisconnectedThread {
-            release,
+            mut release,
             require_history,
             ..
         } = command.operation
@@ -975,9 +993,29 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
         let mut reads = Vec::new();
         let mut original_pages = Vec::new();
         let mut scanned = 0;
+        const FINAL_READ: usize = 7 * 3 + 5;
+        let mut samples = 0_usize;
         let outcome = loop {
             tokio::select! {
-                outcome = &mut attempt.task => break outcome?,
+                outcome = &mut attempt.task => {
+                    let outcome = outcome?;
+                    if !delayed || outcome.is_ok() {
+                        break outcome;
+                    }
+                    // A lagging read must retire the unchecked stream without installing it.
+                    assert!(samples < FINAL_READ && samples.is_multiple_of(3));
+                    assert!(release.await.is_err());
+                    app.finish_cloud_resume(&mut tui, &mut server, attempt, outcome).await?;
+                    assert!(app.chat_widget.thread_stream_disconnected);
+                    attempt = app.reconnect.cloud_resume.take().unwrap();
+                    let next = commands.recv().await.unwrap();
+                    let codex_app_server_client::CloudOperation::ResumeDisconnectedThread { release: fresh, .. }
+                        = next.operation else {
+                        panic!("expected another attachment");
+                    };
+                    release = fresh;
+                    next.response.send(Ok(Ok(response.clone()))).unwrap();
+                }
                 Some(read) = commands.recv() => {
                     let codex_app_server_client::CloudOperation::Request(request) = read.operation else {
                         panic!("expected paginated recovery history");
@@ -987,7 +1025,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
                     let response = match *request {
                         ClientRequest::ThreadTurnsList { .. } if case == ScanLimit => {
                             reads.push("turns");
-                            serde_json::json!({"data": saved_turns, "nextCursor": null})
+                            serde_json::json!({"data": [], "nextCursor": "older-turns"})
                         }
                         ClientRequest::ThreadTurnsList { params, .. } if ended && params.cursor.is_some() => {
                             let turns = (reads.iter().filter(|p| **p == "turns").count() != 2).then(|| test_turn("saved", TurnStatus::Completed, vec![]));
@@ -995,7 +1033,10 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
                         }
                         ClientRequest::ThreadTurnsList { .. } => {
                             reads.push("turns");
-                            let turn = test_turn("missed", status.clone(), Vec::new());
+                            samples += 1;
+                            let running = matches!(case, DelayedLive(running_reads) if samples <= running_reads);
+                            let status = if running { TurnStatus::InProgress } else { status.clone() };
+                            let turn = test_turn("missed", status, Vec::new());
                             let mut turns: Vec<_> = (changed || live || long_steer).then_some(turn).into_iter().collect();
                             if later {
                                 turns.insert(0,test_turn("later",TurnStatus::Completed,Vec::new()));
@@ -1070,7 +1111,12 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
                                 continue;
                             }
                             let row = serde_json::json!({"turnId":"missed","item":if live { &reply } else { &answer }});
-                            let mut rows: Vec<_> = (changed || case == FinishedLive || (partial && !interrupted)).then_some(row).into_iter().collect();
+                            // The last normal read has the live reply, but still lacks the final answer.
+                            let finished_live = case == FinishedLive || (delayed && samples >= FINAL_READ - 2);
+                            let mut rows: Vec<_> = (changed || finished_live || (partial && !interrupted)).then_some(row).into_iter().collect();
+                            if delayed && !finished_live && samples > 3 {
+                                rows.push(serde_json::json!({"turnId":"missed","item":test_agent_message("live-reply", UNTIMED_PREFIX)}));
+                            }
                             if changed && case == DelayedAdmission {
                                 rows.push(serde_json::json!({"turnId":"missed","item":early_prompt}));
                             }
@@ -1081,7 +1127,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
                                     "startedAtMs": timed.then_some(1)
                                 }));
                             }
-                            if case == FinishedLive || later || neighbor || case == AmbiguousInterruption {
+                            if case == FinishedLive || (delayed && samples == FINAL_READ) || later || neighbor || case == AmbiguousInterruption {
                                 let turn = if later { "later" } else { "missed" };
                                 rows.insert(0, serde_json::json!({"turnId":turn,"item":tail}));
                             }
@@ -1148,6 +1194,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
             ),
             RepeatedCursor => assert_eq!(reads, ["turns", "items", "items"].repeat(3)),
             BeforeDelta => assert_eq!(reads, ["turns", "newest", "items"].repeat(3)),
+            DelayedLive(_) => assert_eq!(reads, ["turns", "items"].repeat(FINAL_READ)),
             PersistentEmpty
             | MissingLive
             | AmbiguousInterruption
@@ -1261,6 +1308,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
         };
         tokio::time::resume();
         let recovered_live = provisional
+            || delayed
             || matches!(
                 case,
                 FinishedLive | BeforeDelta | Interrupted(Some(_)) | ScopedFragment
@@ -1375,7 +1423,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
                     SignInChanged | GenericServer => insta::assert_snapshot!(rendered, @"■ Your cloud sign-in changed or expired. Sign in again to access this conversation."),
                     NetworkBlocked => insta::assert_snapshot!(rendered, @"■ The current network policy blocks cloud reconnection."),
                     RepeatedCursor | PersistentEmpty | ScanLimit | MissingLive | MissingAdmission | AmbiguousInterruption | HiddenCompletion | Interrupted(None) => insta::assert_snapshot!(rendered, @"■ Cloud conversation history is unavailable. Sending is paused and your draft is saved here."),
-                    ScopedFragment | LongSteer(_) | LockedStore | Unchanged | SwitchThread | Changed | DelayedAdmission | FinishedLive | BeforeDelta | Interrupted(Some(_)) | DelayedHistory => unreachable!(),
+                    ScopedFragment | LongSteer(_) | LockedStore | Unchanged | SwitchThread | Changed | DelayedAdmission | FinishedLive | DelayedLive(_) | BeforeDelta | Interrupted(Some(_)) | DelayedHistory => unreachable!(),
                 }
             }
             let queued = app.chat_widget.queued_user_message_texts();
@@ -1390,7 +1438,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
             }
         }
         if gap || neighbor {
-            assert_eq!(tui.is_owned_screen(), wider);
+            assert_eq!(tui.is_owned_screen(), owned_window);
             let messages = ["Can we ship?", "Ready?", "Checking", prefix, "Later item"];
             let rendered = app
                 .transcript_cells
@@ -1436,11 +1484,15 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
             }
             let page = serde_json::from_value(serde_json::json!({"data":rows,"nextCursor":null}))?;
             let cells = app.transcript_cells.len();
-            tui.set_owned_screen(/*owned*/ true)?;
+            tui.set_owned_screen(/*owned*/ !terminal_window)?;
+            if terminal_window {
+                app.open_transcript_overlay(&mut tui);
+            }
             app.handle_older_history_page(&mut tui, &mut server, id, &cursor, Ok(page))
                 .await?;
             tui.set_owned_screen(/*owned*/ false)?;
             assert!(!app.scrollback_has_older_history);
+            assert_eq!(app.chat_widget.composer_text_with_pending(), expected_draft);
             let saved = app.ensure_thread_channel(id).store.lock().await.turns[0].clone();
             assert_eq!(saved.status, TurnStatus::Completed);
             if wider {
@@ -1486,7 +1538,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
             assert_eq!(items, [&question, &reply]);
             drop(store);
             assert_eq!(app.chat_widget.last_agent_markdown_text(), Some(prefix));
-        } else if case == FinishedLive {
+        } else if case == FinishedLive || delayed {
             assert_eq!(store.turns.len(), if ended { 3 } else { 2 });
             assert_eq!(store.turns[0].id, "saved");
             let items = store.turns[1].item_payloads().collect::<Vec<_>>();
@@ -1615,6 +1667,189 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn cloud_recovery_discards_a_reply_cut_short_by_steers() -> Result<()> {
+    use crate::app::agents_overview::tests::overview_thread;
+    use TurnStatus::*;
+    use codex_app_server_client::CloudOperation;
+    use itertools::Itertools;
+
+    // (new live events, saved items). Reconnect again before receiving the stale suffix.
+    let early: &[_] = &[(3, 1), (1, 3), (0, 3), (3, 4)];
+    let offline: &[_] = &[(5, 4)];
+    let missed_steers: &[_] = &[(4, 4)];
+    for (phases, completed_at) in [
+        (early, Some(2)),
+        (offline, Some(2)),
+        (offline, None),
+        (missed_steers, Some(2)),
+    ] {
+        let reconnect_early = phases.len() > 1;
+        let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
+        let id = ThreadId::new();
+        let backend_id = crate::backend_id::BackendId::new();
+        app.app_server_target = AppServerTarget::Cloud;
+        app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
+        app.bind_test_backend(backend_id);
+        let session = test_thread_session(id, app.config.cwd.to_path_buf());
+        app.enqueue_primary_thread_session(session, Vec::new())
+            .await?;
+        let (client, mut commands, _events) =
+            codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+        let client = codex_app_server_client::AppServerClient::Cloud(client);
+        let mode = crate::ThreadParamsMode::Cloud;
+        let mut server = AppServerSession::new(backend_id, client, mode);
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        tui.set_owned_screen(/*owned*/ reconnect_early)?;
+        while events.try_recv().is_ok() {}
+        let saved = [
+            test_user_message("prompt", "Check the builds"),
+            test_user_message("steer", "Only check Linux"),
+            test_user_message("second", "Include timing"),
+            test_agent_message("reply", "Linux passed"),
+        ];
+        // Also exercise a stream with a line already committed to terminal history.
+        let fragment = if completed_at.is_none() {
+            "Printed prefix\n\nThe build is"
+        } else {
+            "The build is"
+        };
+        // The newer answer can arrive without the two steer receipts.
+        let next = if phases == missed_steers {
+            &saved[3]
+        } else {
+            &saved[1]
+        };
+        let mut live = [
+            turn_started_notification(id, "turn"),
+            completed_item(id, "turn", saved[0].clone()),
+            agent_message_delta_notification(id, "turn", "fragment", fragment),
+            completed_item(id, "turn", next.clone()),
+            completed_item(id, "turn", saved[2].clone()),
+            // A buffered suffix must not revive the old reply during catch-up.
+            agent_message_delta_notification(id, "turn", "fragment", " stale suffix"),
+            agent_message_delta_notification(id, "turn", "reply", "Linux"),
+        ]
+        .into_iter();
+        app.chat_widget.apply_external_edit("draft".into());
+        let idle = ThreadStatus::Idle;
+        let mut thread = overview_thread(id, /*parent_thread_id*/ None, "Current", idle);
+        thread.cwd = app.config.cwd.clone().into();
+        thread.history_mode = ThreadHistoryMode::Paginated;
+        let response = serde_json::json!({
+            "thread":thread, "model":"gpt-5.5", "modelProvider":thread.model_provider, "cwd":thread.cwd,
+            "approvalPolicy":"never", "approvalsReviewer":"user", "sandbox":{"type":"readOnly"}
+        });
+        let older = test_turn("older", Completed, Vec::new());
+        let long = test_user_message("old", &"Earlier check.\n".repeat(500));
+        for &(events_to_send, saved_count) in phases {
+            let expected = &saved[..saved_count];
+            let done = saved_count == saved.len();
+            let status = if done { Completed } else { InProgress };
+            let advancing = saved_count == 3 && events_to_send > 0;
+            let samples = if advancing || done { 3 } else { 1 };
+            for event in live.by_ref().take(events_to_send) {
+                let tick = completed_at.is_none()
+                    && matches!(event, ServerNotification::AgentMessageDelta(_));
+                app.enqueue_thread_notification(id, event).await?;
+                if tick {
+                    app.drain_outgoing_thread_events(/*reattached*/ None).await;
+                    app.chat_widget.on_commit_tick();
+                }
+            }
+            app.drain_outgoing_thread_events(/*reattached*/ None).await;
+            drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+            if done && reconnect_early {
+                assert!(!app.chat_widget.streamed_answers().contains_key("fragment"));
+            }
+            let row = |item| serde_json::json!({"turnId":"turn","item":item,"completedAtMs":completed_at});
+            let mut rows = expected.iter().rev().map(row).collect_vec();
+            disconnect_cloud_stream(&mut app, &server, id).await;
+            let resume = commands.recv().await.unwrap();
+            let CloudOperation::ResumeDisconnectedThread { release, .. } = resume.operation else {
+                panic!("expected reattachment");
+            };
+            resume.response.send(Ok(Ok(response.clone()))).unwrap();
+            let turn = test_turn("turn", status, Vec::new());
+            let headers = serde_json::json!({"data":[turn,older]});
+            let scoped = serde_json::json!({"data":rows});
+            rows.push(serde_json::json!({"turnId":"older","item":long}));
+            let page = serde_json::json!({"data":rows, "nextCursor":"more"});
+            let pages = std::iter::repeat_n([headers, page], samples);
+            let mut reads = pages.flatten().collect_vec();
+            if advancing {
+                // Cloud saves the second steer between the global and turn-scoped reads.
+                reads[3] = serde_json::json!({"data": &rows[1..], "nextCursor":"more"});
+                reads[1] = reads[3].clone();
+                reads.insert(4, scoped.clone());
+            }
+            let extra = (advancing || !reconnect_early).then_some(scoped);
+            let timeout = Duration::from_secs(/*secs*/ 5);
+            for response in reads.into_iter().chain(extra) {
+                let next = commands.recv();
+                let read = tokio::time::timeout(timeout, next).await?.unwrap();
+                read.response.send(Ok(Ok(response))).unwrap();
+            }
+            let install = finish_cloud_phase(&mut app, &mut tui, &mut server);
+            assert!(tokio::time::timeout(timeout, install).await??);
+            release.await?.0.send(Ok(())).unwrap();
+            assert!(!finish_cloud_phase(&mut app, &mut tui, &mut server).await?);
+            drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+            assert!(!app.chat_widget.thread_stream_disconnected);
+            assert_eq!(app.chat_widget.composer_text_with_pending(), "draft");
+            let mut sent = std::iter::from_fn(|| ops.try_recv().ok());
+            assert!(!sent.any(|op| matches!(op, Op::UserTurn { .. })));
+            if saved_count == 1 {
+                assert!(app.chat_widget.streamed_answers().contains_key("fragment"));
+                continue;
+            }
+            assert!(!app.chat_widget.streamed_answers().contains_key("fragment"));
+            assert!(app.chat_widget.flushed_cloud_replies().next().is_none());
+            let expected_reply = done.then_some("Linux passed");
+            assert_eq!(app.chat_widget.last_agent_markdown_text(), expected_reply);
+            let cells = app.transcript_cells.iter();
+            assert!(cells.filter_map(|c| c.copy_source()).eq(expected_reply));
+            let store = app.ensure_thread_channel(id).store.lock().await;
+            assert!(store.turns[1].item_payloads().eq(expected));
+        }
+        assert!(app.scrollback_has_older_history);
+        let render = |app: &App| {
+            let cells = app.transcript_cells.iter();
+            let lines = cells.flat_map(|cell| cell.display_lines(/*width*/ 120));
+            lines.filter(|line| line.width() > 0).join(" | ")
+        };
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(render(&app), @"› Check the builds | › Only check Linux | › Include timing | • Linux passed");
+        }
+        if !tui.is_owned_screen() {
+            app.flush_native_history(&mut tui);
+            let queued = tui
+                .pending_history_lines_for_test()
+                .iter()
+                .chain(&app.deferred_history_lines)
+                .map(|row| row.line.to_string())
+                .join("\n");
+            assert_eq!(queued.contains("Printed prefix"), completed_at.is_none());
+            assert!(queued.contains("Linux passed"), "{queued}");
+            assert!(!queued.contains("The build is"), "{queued}");
+        }
+
+        let earlier = test_agent_message("fragment", "First answer");
+        app.enqueue_thread_notification(id, completed_item(id, "turn", earlier))
+            .await?;
+        app.drain_outgoing_thread_events(/*reattached*/ None).await;
+        drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(render(&app), @"› Check the builds | • First answer | › Only check Linux | › Include timing | • Linux passed");
+        }
+        assert_eq!(
+            app.chat_widget.last_agent_markdown_text(),
+            Some("Linux passed")
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
     use codex_app_server_client::CloudOperation;
@@ -1656,6 +1891,8 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
         Legacy,
         Short,
         NativeCursor,
+        OfflineReplies,
+        TerminalOfflineReplies,
         TurnCursor,
         OwnedCursor,
         MissingTurn,
@@ -1679,6 +1916,9 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
         (None, Some("confirmed-prompt"), Legacy, NoQuestion),
         (None, None, Short, NoQuestion),
         (None, None, NativeCursor, NoQuestion),
+        (None, None, OfflineReplies, NoQuestion),
+        (None, None, TerminalOfflineReplies, NoQuestion),
+        (None, Some("middle"), OfflineReplies, NoQuestion),
         (None, None, TurnCursor, NoQuestion),
         (None, Some("middle"), OwnedCursor, NoQuestion),
         (None, None, OwnedCursor, RemoteAnswer),
@@ -1697,7 +1937,8 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
         app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
         let native = matches!(pages, NativeCursor | TurnCursor);
         let malformed = matches!(pages, MissingTurn | RepeatedTurn | EndlessTurns);
-        if native {
+        let offline = matches!(pages, OfflineReplies | TerminalOfflineReplies);
+        if native || pages == TerminalOfflineReplies {
             app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
             app.local_settings.tui.terminal_resize_reflow_max_rows = Some(2);
         }
@@ -1831,7 +2072,13 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
                 let offline = test_turn("offline", TurnStatus::InProgress, vec![new]);
                 thread.turns.push(offline);
             }
-            if pages == Short || native || malformed {
+            if offline {
+                // Fill the first viewport with unseen activity. The next page contains
+                // the saved replies, optionally with a genuine hole in the middle.
+                let missed = test_agent_message("missed", &"offline reply\n\n".repeat(500));
+                rows.insert(0, serde_json::json!({"turnId":"active","item":missed}));
+            }
+            if pages == Short || offline || native || malformed {
                 rows.insert(
                     0,
                     serde_json::json!({"turnId":"active","item":remote_answer}),
@@ -1868,14 +2115,21 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
                                         rows.insert(0, serde_json::json!({"turnId":"active","item":remote_answer}));
                                     }
                                 }
-                                let data = if params.cursor.is_none() { rows.as_slice() } else { &[] };
-                                serde_json::json!({"data":data,"nextCursor":(!matches!(pages, Short | TurnCursor)).then(|| page.to_string())})
+                                let (data, more) = match (offline, params.cursor.is_none()) {
+                                    (true, true) => (&rows[..2], true),
+                                    (true, false) => (&rows[2..], false),
+                                    (_, first) => (
+                                        if first { rows.as_slice() } else { &[] },
+                                        !matches!(pages, Short | TurnCursor),
+                                    ),
+                                };
+                                serde_json::json!({"data":data,"nextCursor":more.then(|| page.to_string())})
                             }
                             ClientRequest::ThreadTurnsList { params, .. } => {
                                 let mut turns = vec![
                                     test_turn("earlier", TurnStatus::Completed, Vec::new()),
                                 ];
-                                if late_answer || pages == Short || native {
+                                if late_answer || pages == Short || offline || native {
                                     turns.insert(0, test_turn("active", TurnStatus::Completed, Vec::new()));
                                 }
                                 let index = params.cursor.as_deref().unwrap_or("0").parse::<usize>().unwrap();
@@ -2039,6 +2293,15 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
                     expected.items_view = codex_app_server_protocol::TurnItemsView::Summary;
                 }
                 assert_eq!(store.turns[0], expected);
+                if offline {
+                    assert_eq!(store.turns.len(), 2);
+                    let recovered = store.turns[1]
+                        .items
+                        .iter()
+                        .map(codex_app_server_protocol::ThreadItem::id)
+                        .collect::<Vec<_>>();
+                    assert_eq!(recovered, ["missed", "remote-answer"]);
+                }
                 let title = &store.session.as_ref().unwrap().fork_parent_title;
                 assert_eq!(title.as_deref(), Some("Known parent"));
             }
@@ -2305,8 +2568,10 @@ async fn cloud_startup_loss_holds_input_and_preserves_event_order() -> Result<()
             crate::ThreadParamsMode::Cloud,
         );
         if !will_retry {
-            app.enqueue_primary_thread_notification(turn_started_notification(id, "interrupted"))
-                .await?;
+            app.startup_events
+                .push_back(ThreadBufferedEvent::Notification(Box::new(
+                    turn_started_notification(id, "interrupted"),
+                )));
         }
         if stale {
             app.handle_app_server_event(&server, cloud_stream_loss(id, will_retry))
@@ -3583,7 +3848,8 @@ async fn cloud_resume_picker_case(prefix: Option<&'static str>) -> Result<()> {
             crate::bottom_pane::QueuedInputAction::Plain,
             Vec::new(),
         );
-        app.chat_widget.clear_account_models();
+        app.chat_widget
+            .clear_account_models(/*except_provider*/ None);
         app.chat_widget
             .dispatch_command(crate::slash_command::SlashCommand::Model);
         let request = std::iter::from_fn(|| events.try_recv().ok())
@@ -3910,6 +4176,77 @@ fn is_recording_client_disconnect(error: &WebSocketError) -> bool {
 }
 
 #[tokio::test]
+async fn daybreak_refusal_switch_changes_only_the_offered_thread_without_resending() -> Result<()> {
+    use crate::chatwidget::tests::helpers::set_test_model_catalog;
+    use crate::test_support::DAYBREAK_PROGRAMS;
+    use codex_protocol::turn_input::CyberAccessProgram;
+
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    app.config.model = Some("gpt-5.5".into());
+    let (mut server, requests, proxy) = start_recording_app_server(
+        &app.config,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+    )
+    .await?;
+    let started = server.start_thread(&app.config).await?;
+    let thread_id = started.session.thread_id;
+    let mut missing = started.session.clone();
+    missing.thread_id = ThreadId::new();
+    let missing_id = missing.thread_id;
+    app.bind_thread_view(Some(missing_id));
+    app.chat_widget.handle_thread_session_quiet(missing);
+    app.chat_widget.update_account_state(
+        /*status_account_display*/ None, /*plan_type*/ None,
+        /*has_chatgpt_account*/ true, /*has_codex_backend_auth*/ true,
+    );
+    let mut current = crate::test_support::TEST_MODEL_PRESETS[0].clone();
+    current.model = app.chat_widget.current_model().to_owned();
+    let mut target = current.clone();
+    target.model = "gpt-5.6-terra".into();
+    target.model_specialty = None;
+    target.show_in_picker = true;
+    target.available_access_programs = Some(DAYBREAK_PROGRAMS.clone());
+    let mut standard = DAYBREAK_PROGRAMS.clone();
+    standard.cyber = vec![CyberAccessProgram::Standard];
+    current.available_access_programs = Some(standard);
+    set_test_model_catalog(&mut app.chat_widget, vec![current.clone(), target.clone()]);
+    let defaults = recorded_params(&requests, "config/batchWrite");
+    app.switch_to_daybreak_model(&mut server, thread_id, target.model.clone())
+        .await;
+    assert_eq!(app.chat_widget.current_model(), current.model);
+    assert!(!app.chat_widget.daybreak_enabled);
+    while events.try_recv().is_ok() {}
+    app.switch_to_daybreak_model(&mut server, missing_id, target.model.clone())
+        .await;
+    assert!(next_history_message(&mut events).contains("Failed to read the thread"));
+    assert_eq!(app.chat_widget.current_model(), current.model);
+    assert!(!app.chat_widget.daybreak_enabled);
+
+    app.bind_thread_view(Some(thread_id));
+    app.chat_widget.handle_thread_session_quiet(started.session);
+    app.switch_to_daybreak_model(&mut server, thread_id, target.model.clone())
+        .await;
+    assert_eq!(app.chat_widget.current_model(), target.model);
+    assert_eq!(
+        app.daybreak_program_for_turn(thread_id, &target.model),
+        Ok(Some(CyberAccessProgram::DaybreakBlue))
+    );
+    assert_eq!(
+        server
+            .thread_read(thread_id, /*include_turns*/ false)
+            .await?
+            .daybreak_enabled,
+        Some(true)
+    );
+    assert_eq!(recorded_params(&requests, "config/batchWrite"), defaults);
+    assert!(recorded_params(&requests, "turn/start").is_empty());
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn daybreak_command_persists_and_confirms_each_selection() -> Result<()> {
     use codex_protocol::openai_models::ModelAccessPrograms;
     use codex_protocol::turn_input::CyberAccessProgram;
@@ -4146,11 +4483,11 @@ async fn daybreak_command_persists_and_confirms_each_selection() -> Result<()> {
     app.persist_daybreak_selection(&mut server, thread_id, /*enabled*/ true)
         .await;
     assert!(next_history_message(&mut events).contains("Daybreak on"));
+    let defaults = recorded_params(&requests, "config/batchWrite");
     app.chat_widget.set_model("standard-only");
     let disable = next_disable(&mut events).expect("model switch disables Daybreak");
     assert!(app.chat_widget.daybreak_enabled);
     app.handle_event(&mut tui, &mut server, disable).await?;
-    assert!(next_history_message(&mut events).contains("Daybreak off"));
     let warning = next_history_message(&mut events);
     insta::assert_snapshot!("daybreak_model_switch_warning", warning);
     assert_eq!(
@@ -4160,7 +4497,8 @@ async fn daybreak_command_persists_and_confirms_each_selection() -> Result<()> {
             .daybreak_enabled,
         Some(false)
     );
-    assert!(!app.config.daybreak_enabled);
+    assert!(app.config.daybreak_enabled);
+    assert_eq!(recorded_params(&requests, "config/batchWrite"), defaults);
     app.submit_thread_op(&mut server, thread_id, unsupported_turn)
         .await?;
     assert_eq!(
@@ -4260,6 +4598,7 @@ async fn returning_from_side_chat_reads_parent_only_when_reattaching() -> Result
         /*failed_thread_name*/ None,
     )
     .await?;
+    app.bind_test_backend(server.backend_id());
     let started = server.start_thread(&app.config).await?;
     let parent = started.session.thread_id;
     app.enqueue_primary_thread_session(started.session, started.turns)
@@ -4279,10 +4618,13 @@ async fn returning_from_side_chat_reads_parent_only_when_reattaching() -> Result
         app.select_agent_thread(&mut tui, &mut server, child)
             .await?;
         assert_eq!(app.current_displayed_thread_id(), Some(child));
-        assert_eq!(app.terminal_resume_candidate().unwrap().thread_id, parent);
+        assert_eq!(
+            app.terminal_resume_candidate().await.unwrap().0.thread_id,
+            parent
+        );
         if needs_reattach {
             app.ensure_thread_channel(parent).mark_replay_only();
-            assert!(app.terminal_resume_candidate().is_none());
+            assert!(app.terminal_resume_candidate().await.is_none());
             server
                 .thread_set_name(parent, "Saved parent".to_string())
                 .await?;
@@ -4297,9 +4639,17 @@ async fn returning_from_side_chat_reads_parent_only_when_reattaching() -> Result
         app.select_agent_thread(&mut tui, &mut server, parent)
             .await?;
         assert_eq!(app.current_displayed_thread_id(), Some(parent));
-        let channel = &app.threads.thread_event_channels[&parent];
-        let live = channel.store.lock().await;
-        assert_eq!(app.terminal_resume_candidate(), live.session.as_ref());
+        if needs_reattach {
+            let (session, _) = app.terminal_resume_candidate().await.unwrap();
+            assert_eq!(session.thread_name.as_deref(), Some("Saved parent"));
+            assert_eq!(
+                session
+                    .active_permission_profile
+                    .as_ref()
+                    .map(|p| p.id.as_str()),
+                Some(":workspace")
+            );
+        }
         let reads = recorded_params(&requests, "thread/read");
         assert_eq!(
             reads
@@ -4404,6 +4754,7 @@ pub(super) enum HistoryCapabilities {
     ThreadStartDuringLegacyShutdown,
     ConfigReadUnsupported(i64),
     ConfigReadFails,
+    ConfigRequirementsReadFails,
     LegacyRateLimits,
     LegacyRateLimitsIgnoresThreadId,
     SuperBindingsUnsupported,
@@ -4721,9 +5072,14 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
                                 message: "unknown variant `config/read`".to_string(),
                             },
                         })
-                    } else if history_capabilities == HistoryCapabilities::ConfigReadFails
-                        && request.method == "config/read"
-                    {
+                    } else if matches!(
+                        (history_capabilities, request.method.as_str()),
+                        (HistoryCapabilities::ConfigReadFails, "config/read")
+                            | (
+                                HistoryCapabilities::ConfigRequirementsReadFails,
+                                "configRequirements/read"
+                            )
+                    ) {
                         JSONRPCMessage::Error(JSONRPCError {
                             id: request_id,
                             error: JSONRPCErrorError {
@@ -5185,8 +5541,8 @@ async fn approve_for_me_updates_only_the_initially_resumed_thread() -> Result<()
         /*new_thread_name*/ None,
     )
     .await;
-    let fresh = app.primary_session_configured.as_ref().unwrap();
-    assert_eq!(permissions(fresh), defaults);
+    let fresh = app.root_session().await.unwrap();
+    assert_eq!(permissions(&fresh), defaults);
     let other = create_history_rollout(&app.config, ThreadHistoryMode::Legacy, "other")?;
     let other = server
         .resume_thread(&local, app.config.clone(), other, model.clone())
@@ -5300,7 +5656,7 @@ async fn read_only_history_hides_the_statusline_until_interactive_resume() -> Re
     app.enqueue_primary_thread_session(view.session, view.turns)
         .await?;
     assert!(app.chat_widget.statusline_state().is_none());
-    assert!(app.terminal_resume_candidate().is_none());
+    assert!(app.terminal_resume_candidate().await.is_none());
     let footer = render_bottom_popup(&app.chat_widget, /*width*/ 100);
     insta::assert_snapshot!(footer, @r"
     › Ask Codex to do anything
@@ -5331,8 +5687,10 @@ async fn read_only_history_hides_the_statusline_until_interactive_resume() -> Re
     app.enqueue_primary_thread_session(live.session, live.turns)
         .await?;
     assert!(app.chat_widget.statusline_state().is_some());
-    let resumed = app.terminal_resume_candidate().unwrap();
-    assert_eq!(resumed.thread_id, thread_id);
+    assert_eq!(
+        app.terminal_resume_candidate().await.unwrap().0.thread_id,
+        thread_id
+    );
     let footer = render_bottom_popup(&app.chat_widget, /*width*/ 100);
     assert!(footer.contains(&thread_id.to_string()), "{footer}");
     app.chat_widget
@@ -5489,7 +5847,7 @@ async fn delete_current_thread_navigates_only_after_success() -> Result<()> {
             .fork_side_thread(
                 &app.local_settings,
                 side_config.clone(),
-                /*workspace_roots*/ None,
+                /*parent_permissions*/ None,
                 thread_id,
                 /*selected_profile*/ None,
                 crate::app_server_session::SideChatStorage::Temporary,
@@ -5507,13 +5865,11 @@ async fn delete_current_thread_navigates_only_after_success() -> Result<()> {
         side_config.cwd = side_config.cwd.join("failure");
         assert!(
             server
-                .fork_side_thread(
+                .fork_thread_for_directory_change(
                     &app.local_settings,
                     side_config,
-                    /*workspace_roots*/ None,
                     thread_id,
                     /*selected_profile*/ None,
-                    crate::app_server_session::SideChatStorage::Temporary,
                 )
                 .await
                 .is_err()
@@ -5559,7 +5915,7 @@ async fn delete_current_thread_navigates_only_after_success() -> Result<()> {
         assert_eq!(
             (
                 app.active_thread_id(),
-                app.primary_thread_id,
+                app.root_thread_id(),
                 app.chat_widget.thread_id()
             ),
             (None, None, None)
@@ -5806,9 +6162,10 @@ async fn archive_opens_command_center_before_the_server_replies() -> Result<()> 
             tool_key.clone(),
             dynamic_tool_tasks::DynamicToolTask {
                 source: thread_id.to_string(),
+                deferred: None,
                 generation: uuid::Uuid::new_v4(),
                 reply: server.request_handle().server_request_reply_handle(tool_id),
-                task: Some(tokio::spawn(std::future::pending())),
+                task: Some(AbortOnDropHandle::new(tokio::spawn(std::future::pending()))),
             },
         );
         let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -6048,7 +6405,7 @@ async fn archive_current_thread_returns_to_agents() -> Result<()> {
                 .fork_side_thread(
                     &app.local_settings,
                     side_config,
-                    /*workspace_roots*/ None,
+                    /*parent_permissions*/ None,
                     thread_id,
                     /*selected_profile*/ None,
                     crate::app_server_session::SideChatStorage::Temporary,
@@ -6107,7 +6464,7 @@ async fn archive_current_thread_returns_to_agents() -> Result<()> {
         assert_eq!(
             (
                 app.active_thread_id(),
-                app.primary_thread_id,
+                app.root_thread_id(),
                 app.chat_widget.thread_id()
             ),
             (None, None, None)
@@ -6161,6 +6518,7 @@ async fn local_daemon_registers_approval_gated_mcp_tools_for_both_start_paths_sc
     .await?;
     Box::pin(app_server.start_dynamic_tool_mcp(
         app.config.clone(),
+        /*source_config*/ Default::default(),
         /*workspace_enabled*/ false,
         app.app_event_tx.clone(),
         app.dynamic_tool_status_updates.clone(),
@@ -6485,6 +6843,7 @@ async fn local_mcp_respects_configured_servers_and_managed_requirements() -> Res
         let result = app_server
             .start_dynamic_tool_mcp(
                 app.config.clone(),
+                /*source_config*/ Default::default(),
                 /*workspace_enabled*/ false,
                 app.app_event_tx.clone(),
                 app.dynamic_tool_status_updates.clone(),
@@ -7138,11 +7497,12 @@ async fn check_dynamic_tool_requests(
         (app_server.backend_id(), AppServerRequestId::Integer(105)),
         dynamic_tool_tasks::DynamicToolTask {
             source: thread_id,
+            deferred: None,
             generation: uuid::Uuid::new_v4(),
             reply: app_server
                 .request_handle()
                 .server_request_reply_handle(AppServerRequestId::Integer(105)),
-            task: Some(tokio::spawn(std::future::pending::<()>())),
+            task: Some(AbortOnDropHandle::new(tokio::spawn(std::future::pending()))),
         },
     );
     assert_matches!(
@@ -8142,7 +8502,7 @@ async fn paginated_workflows_never_request_full_thread_history() -> Result<()> {
     Box::pin(app_server.fork_side_thread(
         &crate::test_support::client_settings(&side_config),
         side_config,
-        /*workspace_roots*/ None,
+        /*parent_permissions*/ None,
         paginated_thread_id,
         /*selected_profile*/ None,
         crate::app_server_session::SideChatStorage::Temporary,
@@ -8807,7 +9167,7 @@ terminal_visualization_instructions = true
         .1
         .cwd
         .clone();
-    app.primary_thread_id = Some(ThreadId::new());
+    app.bind_task_root(ThreadId::new());
     crate::boxed_future!(app.handle_event(
         &mut tui,
         &mut server,
@@ -8819,7 +9179,7 @@ terminal_visualization_instructions = true
         .take()
         .expect("deferred checkout completion");
     app.finish_managed_worktree(*created).await;
-    app.primary_thread_id = Some(original);
+    app.bind_task_root(original);
     assert_eq!(app.chat_widget.thread_id(), Some(original));
     assert!(!app.pending_managed_worktree_creation);
     let stale_error = std::iter::from_fn(|| events.try_recv().ok())
@@ -8844,6 +9204,14 @@ terminal_visualization_instructions = true
         cwd: stale_cwd,
         owner: crate::worktree_browser::Owner::None,
     });
+    // Another client can move the active chat while the app still caches the previous cwd.
+    app.config.cwd = home.clone().abs();
+    // Only the dirty source names this profile. The checkout uses its committed settings.
+    app.harness_overrides.permission_profile = None;
+    fs::write(
+        source.join(".codex/config.toml"),
+        "default_permissions = 'server-only'\n",
+    )?;
     for mode in [ManagedWorktreeMode::New, ManagedWorktreeMode::Fork] {
         requests.lock().expect("request recorder lock").clear();
         let previous = app.chat_widget.thread_id();
@@ -9179,6 +9547,11 @@ async fn change_directory_scenario() -> Result<()> {
     app.config.codex_home = codex_home.path().to_path_buf().abs();
     app.config.sqlite = SqliteConfig::new_for_testing(codex_home.path().abs());
     app.harness_overrides.permission_profile = Some(PermissionProfile::workspace_write());
+    // The server must support workspace-write for the denied override case below.
+    fs::write(
+        codex_home.path().join("config.toml"),
+        "windows.sandbox = 'unelevated'\n",
+    )?;
     let names = ["root", "trusted", "unknown", "untrusted", "p", "failure"];
     let [current, trusted, unknown, untrusted, mismatch, failed] =
         names.map(|name| codex_home.path().join(name));
@@ -9228,8 +9601,7 @@ async fn change_directory_scenario() -> Result<()> {
     let (child, capacity) = (tracked.session.thread_id, THREAD_EVENT_CHANNEL_CAPACITY);
     let channel = ThreadEventChannel::new_with_session(capacity, tracked.session, tracked.turns);
     app.threads.thread_event_channels.insert(child, channel);
-    app.threads
-        .agent_navigation
+    app.agents_mut()
         .upsert(child, nick, role, /*is_closed*/ false);
     let store = app.threads.thread_event_channels[&child].store.clone();
     let config_path = codex_home.path().join("config.toml");
@@ -9289,6 +9661,9 @@ async fn change_directory_scenario() -> Result<()> {
         ("../trusted", "reviewer", "reviewer"),
         ("../trusted", "standalone_reviewer", "reviewer"),
         ("../p", "named", "different settings"),
+        ("../failure", "sandbox", "different settings"),
+        ("../failure", "sandbox_mode", "different settings"),
+        ("../trusted", "legacy", "different settings"),
         (
             "../trusted",
             "restored",
@@ -9301,9 +9676,7 @@ async fn change_directory_scenario() -> Result<()> {
             app.config.approvals_reviewer = ApprovalsReviewer::AutoReview;
             fs::write(&requirements, "allowed_approvals_reviewers = [\"user\"]")?;
         }
-        app.threads
-            .agent_navigation
-            .set_running(child, kind == "running");
+        app.agents_mut().set_running(child, kind == "running");
         store.lock().await.active_turn_id = (kind == "active").then(|| "active".into());
         app.loader_overrides.system_requirements_path = matches!(
             kind,
@@ -9333,6 +9706,31 @@ async fn change_directory_scenario() -> Result<()> {
         app.runtime_permission_profile_override =
             matches!(kind, "profile" | "reviewer" | "named" | "restored").then_some(profile);
         app.app_server_target = crate::AppServerTarget::Embedded;
+        if matches!(kind, "sandbox" | "sandbox_mode") {
+            app.harness_overrides.permission_profile = None;
+            if kind == "sandbox" {
+                app.harness_overrides.sandbox_mode = Some(SandboxMode::WorkspaceWrite);
+            } else {
+                app.cli_kv_overrides
+                    .push(("sandbox_mode".into(), "workspace-write".into()));
+            }
+            let launch = app.rebuild_config_for_cwd(current.clone()).await?;
+            app.prepare_fresh_permission_overrides(Some(&launch));
+            fs::write(
+                failed.join(".codex/config.toml"),
+                "sandbox_workspace_write.network_access = true",
+            )?;
+        }
+        if kind == "legacy" {
+            app.cli_kv_overrides.push((
+                "sandbox_workspace_write.network_access".into(),
+                false.into(),
+            ));
+            let launch = app.rebuild_config_for_cwd(current.clone()).await?;
+            app.cli_kv_overrides.pop();
+            app.prepare_fresh_permission_overrides(Some(&launch));
+            app.harness_overrides.permission_profile = Some(PermissionProfile::Disabled);
+        }
         if kind == "workspace" {
             let endpoint = crate::resolve_remote_addr("ws://127.0.0.1:8765")?;
             app.app_server_target = crate::AppServerTarget::Remote { endpoint };
@@ -9346,11 +9744,25 @@ async fn change_directory_scenario() -> Result<()> {
         } else if kind == "child" {
             app.threads.thread_event_channels.remove(&child);
         }
+        if kind == "legacy" {
+            tui.pause_events();
+            app.new_agents_overview_session(&mut tui, &mut server, Some(trusted.clone()))
+                .await?;
+            assert!(recorded_params(&requests, "thread/start").is_empty());
+            history();
+        }
         let thread_id = [original, ThreadId::new()][usize::from(kind == "stale")];
         app.handle_event(&mut tui, &mut server, change(thread_id, path))
             .await?;
         if let Some(pending) = app.pending_working_directory_change.take() {
             Box::pin(app.finish_working_directory_change(&mut tui, &mut server, pending)).await;
+        }
+        if matches!(kind, "sandbox" | "sandbox_mode") {
+            app.harness_overrides.sandbox_mode = None;
+            if kind == "sandbox_mode" {
+                app.cli_kv_overrides.pop();
+            }
+            fs::write(failed.join(".codex/config.toml"), "")?;
         }
         assert_eq!(app.chat_widget.thread_id(), Some(original));
         assert_eq!(app.config.cwd, current.clone().abs());
@@ -9373,7 +9785,7 @@ async fn change_directory_scenario() -> Result<()> {
         } else if kind == "restored" {
             assert_snapshot!(output, @"■ Permission profile cannot be preserved by /cd.");
         }
-        assert!(output.contains(expected), "{path}");
+        assert!(output.contains(expected), "{kind}: {output}");
         app.clear_committed_mcp_inventory_loading();
     }
     let tracked = server.start_thread(&app.config).await?;
@@ -9384,9 +9796,9 @@ async fn change_directory_scenario() -> Result<()> {
         tracked.turns,
     );
     app.threads.thread_event_channels.insert(closed, channel);
-    app.threads.agent_navigation.mark_closed(child);
+    app.agents_mut().mark_closed(child);
     for has_stale_replay_turn in [false, true] {
-        app.threads.agent_navigation.upsert(
+        app.agents_mut().upsert(
             closed, /*agent_nickname*/ None, /*agent_role*/ None,
             /*is_closed*/ false,
         );
@@ -9402,7 +9814,7 @@ async fn change_directory_scenario() -> Result<()> {
         )]);
         if has_stale_replay_turn {
             channel.mark_replay_only();
-            app.threads.agent_navigation.mark_closed(closed);
+            app.agents_mut().mark_closed(closed);
         } else {
             app.enqueue_thread_notification(closed, thread_closed_notification(closed))
                 .await?;
@@ -9419,7 +9831,7 @@ async fn change_directory_scenario() -> Result<()> {
             assert_snapshot!(output, @"■ Failed to change: thread/fork failed during TUI bootstrap: thread/fork failed: forced thread/name/set failure (code -32603)");
         }
     }
-    app.threads.agent_navigation.upsert(
+    app.agents_mut().upsert(
         child, /*agent_nickname*/ None, /*agent_role*/ None, /*is_closed*/ false,
     );
     app.set_approvals_reviewer_in_app_and_widget(ApprovalsReviewer::AutoReview);
@@ -9458,7 +9870,7 @@ async fn change_directory_scenario() -> Result<()> {
     let base = meta.meta.history_base;
     assert!(copied.contains("saved history") || base.is_some_and(|h| h.thread_id == original));
     assert_eq!(app.config.cwd, trusted.clone().abs());
-    let configured = app.primary_session_configured.as_ref().expect("session");
+    let configured = app.root_session().await.expect("session");
     let source = codex_utils_path_uri::PathUri::from_abs_path(&agents.abs());
     assert!(configured.instruction_source_paths.contains(&source));
     assert_eq!(configured.approvals_reviewer, ApprovalsReviewer::AutoReview);
@@ -9568,20 +9980,29 @@ async fn change_directory_scenario() -> Result<()> {
     assert_eq!(rec(req, "thread/fork")[0]["approvalPolicy"], "untrusted");
     let warning = "Project-local config, hooks, and exec policies are disabled";
     assert!(history().iter().any(|line| line.contains(warning)));
-    let untrusted_permissions = app.config.permissions.permission_profile().clone();
+    let untrusted_permissions = app
+        .config
+        .permissions
+        .permission_profile()
+        .to_legacy_sandbox_policy(&untrusted)?;
     assert_eq!(app.chat_widget.config_panel_tui.mouse_scroll_speed, None);
     app.change_working_directory(&mut tui, &mut server, trusted.clone().abs())
         .await;
-    assert_eq!(app.config.cwd, trusted.abs());
+    assert_eq!(app.config.cwd.as_path(), trusted);
     assert_eq!(
-        (
-            app.config.permissions.approval_policy.value(),
-            app.config.permissions.permission_profile()
-        ),
-        (
-            AskForApproval::UnlessTrusted.to_core(),
-            &untrusted_permissions
-        )
+        app.config.permissions.approval_policy.value(),
+        AskForApproval::UnlessTrusted.to_core()
+    );
+    // The protected .codex directory follows the destination.
+    let profile = app.config.permissions.permission_profile();
+    assert_eq!(
+        profile.to_legacy_sandbox_policy(&trusted)?,
+        untrusted_permissions
+    );
+    assert!(
+        !profile
+            .file_system_sandbox_policy()
+            .can_write_local_path_with_cwd(&trusted.join(".codex/config.toml"), &trusted)
     );
     app.chat_widget.open_config_panel();
     app.chat_widget.handle_key_event(KeyCode::Char('/').into());
@@ -9605,6 +10026,29 @@ async fn change_directory_scenario() -> Result<()> {
     );
     let picker = render_bottom_popup(&app.chat_widget, /*width*/ 80);
     assert!(picker.contains("1.75× (current)"));
+
+    // Moving up must keep the nested project's metadata protected, even if the
+    // server can accept the move with a read-only profile.
+    crate::legacy_core::config::set_project_trust_level(
+        codex_home.path(),
+        codex_home.path(),
+        T::Trusted,
+    )
+    .map_err(|error| color_eyre::eyre::eyre!(error.to_string()))?;
+    requests.lock().expect("request recorder lock").clear();
+    app.change_working_directory(&mut tui, &mut server, codex_home.path().abs())
+        .await;
+    assert_eq!(rec(req, "thread/fork").len(), 1);
+    let confirmed = app.chat_widget.confirmed_permissions.as_ref().unwrap();
+    assert!(
+        !confirmed
+            .profile
+            .file_system_sandbox_policy()
+            .can_write_local_path_with_cwd(
+                &trusted.join(".codex/config.toml"),
+                &confirmed.cwd.to_path_buf()
+            )
+    );
     server.shutdown().await?;
     proxy.await??;
     Ok(())
@@ -10041,7 +10485,7 @@ fn session_lifecycle_avoids_redundant_subagent_metadata_reads() -> Result<()> {
                 // Include the selected root’s receipt as well as the loaded child metadata.
                 assert_eq!(take_backfill_counts(&requests), (1, expected_reads + 1));
                 assert_eq!(
-                    app.threads.agent_navigation.get(&child_thread_id),
+                    app.agents().get(&child_thread_id),
                     Some(&AgentPickerThreadEntry {
                         agent_nickname: Some("worker".to_string()),
                         agent_role: Some("worker".to_string()),
@@ -10103,7 +10547,7 @@ fn session_lifecycle_avoids_redundant_subagent_metadata_reads() -> Result<()> {
                     ),
                     /*replay_kind*/ None,
                 );
-                app.threads.agent_navigation.mark_stopped(child_thread_id);
+                app.agents_mut().mark_stopped(child_thread_id);
                 release_tx.send(()).expect("release blocked thread list");
                 let discovered_thread_id = ThreadId::new();
                 let mut completion = tokio::time::timeout(Duration::from_secs(5), async {
@@ -10135,18 +10579,13 @@ fn session_lifecycle_avoids_redundant_subagent_metadata_reads() -> Result<()> {
                 }
                 Box::pin(app.handle_event(&mut tui, &mut app_server, completion)).await?;
                 assert_eq!(
-                    app.threads
-                        .agent_navigation
+                    app.agents()
                         .ordered_threads()
                         .last()
                         .map(|(thread_id, _)| *thread_id),
                     Some(discovered_thread_id)
                 );
-                assert!(
-                    !app.threads
-                        .agent_navigation
-                        .is_parent_owned(discovered_thread_id)
-                );
+                assert!(!app.agents().is_parent_owned(discovered_thread_id));
                 assert_eq!(
                     app.chat_widget.selected_index_for_present_view(
                         super::super::agent_picker::AGENT_PICKER_VIEW_ID
@@ -10155,8 +10594,7 @@ fn session_lifecycle_avoids_redundant_subagent_metadata_reads() -> Result<()> {
                 );
                 assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("echo hello"));
                 assert!(
-                    app.threads
-                        .agent_navigation
+                    app.agents()
                         .get(&child_thread_id)
                         .is_some_and(|entry| !entry.is_running)
                 );
@@ -10196,7 +10634,7 @@ async fn external_writer_escape_preserves_snapshot_and_explicit_quits() -> Resul
         .await?;
         app.app_server_target = target;
         app.bind_thread_view(Some(thread_id));
-        app.primary_thread_id = Some(thread_id);
+        app.bind_task_root(thread_id);
         app.ensure_thread_channel(thread_id).mark_external_writer();
         app.chat_widget.show_external_writer_thread();
         app.chat_widget.insert_str("Retained draft");

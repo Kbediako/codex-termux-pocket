@@ -253,6 +253,9 @@ impl ConfigLayerEntry {
 
 #[derive(Debug, Clone, Default)]
 pub struct ConfigLayerStack {
+    /// Host reload generation captured before reading the user layer. An MCP-only
+    /// refresh retains this value along with the previous user settings.
+    pub user_config_generation: u64,
     /// Runtime-only EMA authority; it does not change the configuration's contents.
     cloud_config_binding: Option<crate::CloudConfigBundleBinding>,
     /// Runtime-only cancellation inherited by config snapshots and pending EMA startups.
@@ -305,6 +308,7 @@ pub struct ConfigLayerStack {
 impl PartialEq for ConfigLayerStack {
     fn eq(&self, other: &Self) -> bool {
         let Self {
+            user_config_generation: _,
             cloud_config_binding: _,
             mcp_ema_cancellation: _,
             applied_config_server,
@@ -367,6 +371,7 @@ impl ConfigLayerStack {
             &requirements_toml,
         )?);
         let mut stack = Self {
+            user_config_generation: 0,
             cloud_config_binding: None,
             mcp_ema_cancellation: crate::McpEmaCancellation::default(),
             applied_config_server: None,
@@ -753,6 +758,14 @@ impl ConfigLayerStack {
         Ok(self)
     }
 
+    /// Replaces session MCP declarations. An empty table restores inherited servers.
+    pub fn with_session_mcp_servers(self, servers: TomlValue) -> std::io::Result<Self> {
+        let updated = self.with_session_section("mcp_servers", servers)?;
+        // Editing an existing session layer must enforce the same helper grants as inserting one.
+        validate_enabled_config_layers(updated.all_layers_low_to_high())?;
+        Ok(updated)
+    }
+
     pub fn with_session_plugins(self, plugins: TomlValue) -> std::io::Result<Self> {
         self.with_session_section("plugins", plugins)
     }
@@ -804,6 +817,7 @@ impl ConfigLayerStack {
     /// every non-user layer already present in this stack.
     pub fn with_user_layer_from(&self, other: &Self) -> Self {
         let mut stack = self.clone();
+        stack.user_config_generation = other.user_config_generation;
         let layers = &mut stack.layers;
         layers.retain(|layer| !matches!(layer.name, ConfigLayerSource::User { .. }));
         let user_layers = other

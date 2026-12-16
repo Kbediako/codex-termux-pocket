@@ -38,10 +38,26 @@ fn unsupported_filters_do_not_return_unrelated_cloud_rows() {
         json!({"sourceKinds": ["exec"]}),
         json!({"attachedToThreadId": "other"}),
         json!({"modelProviders": ["other"]}),
+        json!({"sectionId": "other"}),
+        json!({"sortKey": "section_position"}),
+        json!({"sortKey": "section_position", "sectionId": "s", "includedThreadIds": []}),
     ] {
         let params = serde_json::from_value(filter).unwrap();
         assert!(thread_list_query(params).is_err());
     }
+}
+
+#[test]
+fn named_cloud_sections_default_to_ascending_position() {
+    let params =
+        serde_json::from_value(json!({"sortKey": "section_position", "sectionId": "pins"}))
+            .unwrap();
+    let query = thread_list_query(params).unwrap();
+    assert!(matches!(query.sort_key, cloud::ThreadSortKey::SectionPosition(id) if id == "pins"));
+    assert!(matches!(
+        query.sort_direction,
+        cloud::ThreadSortDirection::Asc
+    ));
 }
 
 fn message() -> protocol::TurnStartParams {
@@ -209,4 +225,24 @@ fn admission_receipts_preserve_server_turns_and_duplicate_identity() -> Result<(
         assert_eq!(actual, turn_id);
     }
     Ok(())
+}
+
+#[test]
+fn only_bound_builtin_mentions_select_files_once() {
+    let uri = "skill://system/system_one/review";
+    let link = format!("[$review]({uri})");
+    let input = protocol::UserInput::Text {
+        text: format!("{link} [$review](skill://system/system_two/review)"),
+        text_elements: vec![protocol::TextElement::new(
+            protocol::ByteRange {
+                start: 0,
+                end: link.len(),
+            },
+            Some("$review".into()),
+        )],
+    };
+    assert_eq!(
+        selected_builtin_skills(&[input.clone(), input]),
+        vec![uri.to_owned()]
+    );
 }

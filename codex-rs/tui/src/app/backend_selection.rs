@@ -32,7 +32,7 @@ impl App {
         let Some((owner, thread_id)) = self.threads.overview.unused_startup_thread else {
             return;
         };
-        if self.primary_thread_id.is_none_or(|id| id == thread_id)
+        if self.root_thread_id().is_none_or(|id| id == thread_id)
             || self.agents_overview.pending_pin_change.is_some()
             || self.threads.overview.removed_threads.contains(&thread_id)
         {
@@ -49,7 +49,10 @@ impl App {
                 .get(&owner.thread(thread_id))
                 .is_some_and(ThreadInputState::has_unsent_input)
             || matches!(self.threads.overview.dispatched_requests.get(&thread_id), Some(requests) if !requests.is_empty())
-            || matches!(overview.pins_by_backend.get(&owner), Some(Some(pins)) if pins.contains(&thread_id))
+            || overview
+                .pins_by_backend
+                .get(&owner)
+                .is_some_and(|pins| pins.ids(self, owner).any(|id| *id == thread_id))
             || matches!(self.threads.overview.threads.get(&thread_id), Some(Some(row)) if row.name.is_some() || !row.preview.is_empty() || matches!(row.status, ThreadStatus::Active { .. }))
         {
             self.threads.overview.unused_startup_thread = None;
@@ -221,6 +224,7 @@ impl App {
                     tui,
                     &settings.local_settings,
                     settings.config.cwd.as_path(),
+                    self.draft_command_center(tui, name.as_deref()),
                 ));
                 (name, None, None)
             }
@@ -367,7 +371,7 @@ impl App {
                 cloud_start,
             )
             .map_err(|error| format!("Failed to start the new conversation: {error}"));
-        let Some(started) = if responsive_cloud_switch {
+        let Some((started, thread)) = if responsive_cloud_switch {
             let events = tui.event_stream();
             wait_for_cloud_switch(
                 self,
@@ -433,6 +437,7 @@ impl App {
             destination,
             PreparedFreshSession {
                 started,
+                thread,
                 config,
                 local_settings,
                 saved_cloud_environment: saved_environment.clone(),
@@ -451,7 +456,7 @@ impl App {
             && self.current_displayed_thread_id() == Some(destination_thread)
         {
             destination.move_staged_cloud_settings(source.thread_id, destination_thread);
-            self.chat_widget.sync_service_tier_commands();
+            self.chat_widget.sync_model_commands();
             self.chat_widget.refresh_status_surfaces();
         }
         if !backends.session_at_mut(slot).uses_remote_workspace()
@@ -491,6 +496,12 @@ impl App {
                     .blank_sessions
                     .contains_key(&thread_id)
             {
+                let source = outgoing_owner.thread(thread_id);
+                let center = &self.agents_overview;
+                if center.cloud_rows.contains(source) {
+                    center.view().rendered_threads.retain(|k| *k != source);
+                    self.update_cloud_rows(tui, backends);
+                }
                 let outgoing = backends.session_at_mut(outgoing_slot);
                 self.cancel_cloud_inventory_refresh(outgoing).await;
                 match self.unsubscribe_idle_thread(outgoing, thread_id).await {
@@ -629,7 +640,7 @@ impl App {
     }
 
     // Both create and resume call this after the destination thread is ready.
-    async fn switch_backend_context(
+    pub(super) async fn switch_backend_context(
         &mut self,
         tui: &mut tui::Tui,
         backends: &mut BackendSessions,
@@ -709,11 +720,15 @@ impl App {
             return;
         };
         self.bind_backend_workspace(destination, cwd);
+        self.bind_account(destination, bootstrap);
+    }
+
+    pub(super) fn bind_account(&mut self, host: &AppServerSession, bootstrap: AppServerBootstrap) {
         self.chat_widget.statusline_blocked_by_policy =
             bootstrap.required_statusline_enabled == Some(false);
         self.model_catalog = Arc::new(
             ModelCatalog::new(bootstrap.available_models, bootstrap.catalog_provider)
-                .for_backend(destination.backend_id(), &mut self.provider_writes)
+                .for_backend(host.backend_id(), &mut self.provider_writes)
                 .with_collaboration_modes(bootstrap.collaboration_modes),
         );
         self.feedback_audience = bootstrap.feedback_audience;
@@ -747,6 +762,47 @@ impl App {
     }
 
     pub(super) fn resume_backend_session<'a>(
+        &'a mut self,
+        tui: &'a mut tui::Tui,
+        backends: &'a mut BackendSessions,
+        target: SessionTarget,
+    ) -> futures::future::LocalBoxFuture<'a, Result<AppRunControl>> {
+        Box::pin(async move {
+            // The resume picker also uses this path. Only finish a selection
+            // for the task the dock was opening before the handoff.
+            let owner = target.backend_id;
+            let opening = self.agents_overview.view().opening_task;
+            let selection = opening
+                .filter(|task| {
+                    task.thread_id == target.thread_id && self.workspace_center_owns_input()
+                })
+                .map(|task| self.docked_selection(task.thread_id));
+            if self.overview_selected_index().is_some()
+                && matches!(
+                    self.backend_registry.request_handle(owner),
+                    Some(AppServerRequestHandle::Cloud(_))
+                )
+                && let Some(thread) = self.threads.overview.listed(target.thread_id)
+            {
+                let title = super::agents_overview_view::display_title(thread).to_owned();
+                self.begin_cloud_open(tui, target.clone(), title)?;
+            }
+            let result = self
+                .resume_backend_session_inner(tui, backends, target)
+                .await;
+            self.finish_cloud_open(tui);
+            if let Some(selection) = selection
+                && matches!(result, Ok(AppRunControl::Continue))
+                && self.selected_backend_id() == owner
+                && let Some(server) = backends.session(owner)
+            {
+                self.finish_docked_selection(tui, server, selection).await;
+            }
+            result
+        })
+    }
+
+    fn resume_backend_session_inner<'a>(
         &'a mut self,
         tui: &'a mut tui::Tui,
         backends: &'a mut BackendSessions,
@@ -838,6 +894,9 @@ impl App {
             };
             let bootstrap = match self.wait_for_opening_task(tui, prepare).await {
                 Ok(bootstrap) => bootstrap,
+                Err(error) if error.is::<super::cloud_open::Canceled>() => {
+                    return Ok(AppRunControl::Continue);
+                }
                 Err(error) => {
                     let message = format!("Failed to prepare the conversation: {error}");
                     self.add_session_picker_error(message);

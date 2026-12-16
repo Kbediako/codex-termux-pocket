@@ -18,6 +18,7 @@ use codex_config::ConstrainedWithSource;
 use codex_config::FeatureRequirementsToml;
 use codex_config::ManagedAuthPolicy;
 use codex_config::McpEnterpriseManagedAuthConfig;
+use codex_config::McpServerDisabledReason;
 use codex_config::McpServerRequirement;
 use codex_config::PermissionConfig;
 use codex_config::PluginRequirementsToml;
@@ -88,6 +89,7 @@ use codex_features::RuntimeAuthMode;
 use codex_features::SleepToolMode;
 use codex_features::TokenBudgetConfigToml;
 use codex_git_utils::resolve_root_git_project_for_trust;
+use codex_guardian_context::ElasticBudgetConfig;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyPolicy;
 use codex_login::AuthManagerConfig;
@@ -132,6 +134,7 @@ use codex_protocol::models::BaseInstructionsProvenance;
 use codex_protocol::models::PermissionProfile;
 pub use codex_protocol::models::PermissionProfileSnapshot;
 use codex_protocol::models::ProfileWorkspaceRoot;
+use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::permissions::DenyReadValidator;
@@ -364,6 +367,13 @@ pub struct McpLaunchCwds {
     pub plugins: HashMap<String, HashMap<String, AbsolutePathBuf>>,
     /// Server name, expected executable, and launch directory.
     pub configured: HashMap<String, (String, AbsolutePathBuf)>,
+}
+
+/// Selects which project layers to combine with retained session flags and current policy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProjectLayers {
+    Refreshed,
+    FromSession,
 }
 
 /// Application configuration loaded from disk and merged with overrides.
@@ -782,7 +792,7 @@ pub struct Config {
     pub guardian_v3: Option<Arc<GuardianV3ConfigToml>>,
     /// Shared section limits when synchronous Guardian uses elastic budgeting.
     pub guardian_sync_elastic_budget: Option<codex_guardian_context::ElasticBudgetConfig>,
-    /// The same limits when asynchronous scoring opts into elastic budgeting.
+    /// The same limits when asynchronous scoring uses elastic budgeting.
     pub guardian_async_elastic_budget: Option<codex_guardian_context::ElasticBudgetConfig>,
 
     /// Optional replacement for the gated history-retrieval instructions.
@@ -813,6 +823,8 @@ pub struct Config {
 
     /// Optional token budget override for the available-skills catalog.
     pub skill_max_context_tokens: Option<NonZeroUsize>,
+    /// Explicit override for the model's skills catalog layout.
+    pub skill_catalog_layout: Option<codex_config::SkillCatalogLayout>,
 
     /// Whether cloud skills are discovered and exposed to the model.
     pub cloud_skill_enabled: bool,
@@ -1804,6 +1816,13 @@ impl Config {
         }
     }
 
+    /// Host-selected Guardian providers use classifier defaults and skip local budget overrides.
+    pub fn guardian_async_context_budgeting(&self) -> Option<&ElasticBudgetConfig> {
+        self.guardian_async_elastic_budget
+            .as_ref()
+            .filter(|_| self.guardian_model_provider.is_none())
+    }
+
     /// Resolves recorder limits from the Sync Elastic retained-instruction entry budget.
     pub(crate) fn guardian_retention_policy(
         &self,
@@ -2017,6 +2036,13 @@ impl Config {
         } else {
             factory
         }
+    }
+
+    pub(crate) fn uses_grouped_skill_catalog(&self, model: &ModelInfo) -> bool {
+        self.skill_catalog_layout
+            .or(model.skill_catalog_layout)
+            .unwrap_or_default()
+            .is_grouped()
     }
 
     /// Build the plugin-manager input from the effective config.
@@ -2249,10 +2275,18 @@ impl Config {
 
     pub fn workspace_routing_context(&self) -> codex_model_provider::WorkspaceRoutingContext {
         codex_model_provider::WorkspaceRoutingContext::new(self.chatgpt_base_url.clone())
-            .with_session(codex_login::WorkspaceRoutingSession {
-                cwd: self.cwd.to_path_buf(),
-                config_layer_stack: self.config_layer_stack.clone(),
-            })
+            .with_session(self.workspace_routing_session())
+    }
+
+    /// The validated inputs needed to check an existing workspace route.
+    pub fn workspace_routing_session(&self) -> codex_login::WorkspaceRoutingSession {
+        codex_login::WorkspaceRoutingSession {
+            cwd: self.cwd.to_path_buf(),
+            model_provider_id: self.model_provider_id.clone(),
+            model_provider: self.model_provider.clone(),
+            chatgpt_base_url: self.chatgpt_base_url.clone(),
+            config_layer_stack: self.config_layer_stack.clone(),
+        }
     }
 
     pub async fn rebuild_with_session_layers(
@@ -2260,9 +2294,10 @@ impl Config {
         cwd: PathBuf,
         refreshed_layers: &ConfigLayerStack,
         codex_home: AbsolutePathBuf,
+        project_layers: ProjectLayers,
     ) -> std::io::Result<Self> {
         let config_layer_stack =
-            Self::layer_stack_preserving_session(session_layers, refreshed_layers)?;
+            Self::layer_stack_preserving_session(session_layers, refreshed_layers, project_layers)?;
         let cfg = config_toml_from_layers(&config_layer_stack).await?;
         Self::load_config_with_layer_stack(
             LOCAL_FS.as_ref(),
@@ -2280,16 +2315,22 @@ impl Config {
     fn layer_stack_preserving_session(
         session_layers: &ConfigLayerStack,
         refreshed_layers: &ConfigLayerStack,
+        project_layers: ProjectLayers,
     ) -> std::io::Result<ConfigLayerStack> {
+        let retain = |source: &ConfigLayerSource| {
+            matches!(source, ConfigLayerSource::SessionFlags)
+                || (project_layers == ProjectLayers::FromSession
+                    && matches!(source, ConfigLayerSource::Project { .. }))
+        };
         let mut layers = refreshed_layers
             .all_layers_low_to_high()
-            .filter(|layer| !is_session_layer(&layer.name))
+            .filter(|layer| !retain(&layer.name))
             .cloned()
             .collect::<Vec<_>>();
         layers.extend(
             session_layers
                 .all_layers_low_to_high()
-                .filter(|layer| is_session_layer(&layer.name))
+                .filter(|layer| retain(&layer.name))
                 .cloned(),
         );
         layers.sort_by_key(|layer| layer.name.precedence());
@@ -2374,6 +2415,24 @@ pub fn resolve_profile_v2_config_path(
 pub struct ConfigTomlLoadResult {
     pub config_toml: ConfigToml,
     pub config_layer_stack: ConfigLayerStack,
+}
+
+// Only a real override should prevent policy discovery from following the signed-in account.
+fn configured_chatgpt_base_url<'a>(
+    config: &'a ConfigToml,
+    layers: &'a ConfigLayerStack,
+) -> Option<&'a str> {
+    if let Some(required) = &layers.requirements().chatgpt_base_url {
+        return Some(&required.value);
+    }
+    let url = config.chatgpt_base_url.as_deref()?;
+    let source = layers
+        .layers_high_to_low()
+        .find(|layer| layer.config.get("chatgpt_base_url").is_some());
+    match source.map(|layer| &layer.name) {
+        Some(ConfigLayerSource::PackagedDefaults { .. }) => None,
+        _ => Some(url),
+    }
 }
 
 /// Loads the partially merged config together with the layer stack used to
@@ -2477,6 +2536,15 @@ fn filter_mcp_servers_by_requirements(
             .get(name)
             .is_some_and(|requirement| server.matches_requirement(requirement));
         if allowed {
+            // The host may have bound the upstream after this allowlist denied the proxy.
+            // Undo only this source's denial, preserving an explicit disable.
+            if server.upstream_url.is_some()
+                && let Some(McpServerDisabledReason::Requirements { source: denied_by }) =
+                    &server.disabled_reason
+                && *denied_by == source
+            {
+                server.enabled = true;
+            }
             server.disabled_reason = None;
         } else {
             server.disable_by_requirements(source.clone());
@@ -2811,10 +2879,6 @@ fn thread_store_config(thread_store: Option<ThreadStoreToml>) -> ThreadStoreConf
         Some(ThreadStoreToml::InMemory { id }) => ThreadStoreConfig::InMemory { id },
         None => ThreadStoreConfig::Local,
     }
-}
-
-fn is_session_layer(source: &ConfigLayerSource) -> bool {
-    matches!(source, ConfigLayerSource::SessionFlags)
 }
 
 // Resolve the named-profile catalog and selected profile id together. Runtime
@@ -3634,15 +3698,7 @@ impl Config {
             config_layer_stack.requirements(),
             &mut startup_warnings,
         );
-        // Packaged defaults supply a URL even when no override was configured.
-        let chatgpt_base_url_is_explicit =
-            config_layer_stack.requirements().chatgpt_base_url.is_some()
-                || cfg.chatgpt_base_url.is_some() && config_layer_stack
-                    .layers_high_to_low()
-                    .find(|layer| layer.config.get("chatgpt_base_url").is_some())
-                    .is_none_or(|layer| {
-                        !matches!(layer.name, ConfigLayerSource::PackagedDefaults { .. })
-                    });
+        let chatgpt_base_url_is_explicit = configured_chatgpt_base_url(&cfg, &config_layer_stack).is_some();
         // Destructure every field to ensure ConfigRequirements additions are
         // either applied above or handled while constructing the final Config.
         let ConfigRequirements {
@@ -4535,6 +4591,7 @@ impl Config {
             .as_ref()
             .and_then(|skills| skills.include_instructions)
             .unwrap_or(true);
+        let skill_catalog_layout = cfg.skills.as_ref().and_then(|skills| skills.catalog_layout);
         let skill_max_context_tokens = cfg
             .skills
             .as_ref()
@@ -4557,7 +4614,10 @@ impl Config {
             );
         }
         let sync_elastic = guardian.and_then(|g| g.sync_elastic_budgeting);
-        let async_elastic = guardian.is_some_and(|g| g.async_elastic_budgeting == Some(true));
+        let async_elastic = guardian
+            .and_then(|g| g.async_elastic_budgeting)
+            .or(sync_elastic)
+            .unwrap_or(true);
         let sections = guardian.and_then(|g| g.sync_elastic_sections.as_ref());
         // An omitted sync switch selects the built-in policy. With sync explicitly
         // disabled, async can still use the shared table without changing capture.
@@ -4905,6 +4965,7 @@ impl Config {
             include_collaboration_mode_instructions,
             include_skill_instructions,
             skill_max_context_tokens,
+            skill_catalog_layout,
             cloud_skill_enabled,
             orchestrator_mcp_enabled,
             include_environment_context,

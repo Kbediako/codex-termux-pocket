@@ -254,6 +254,8 @@ async fn cloud_recovery_settles_an_admitted_turn_before_its_stream_start() {
         chat.thread_params_mode = crate::ThreadParamsMode::Cloud;
         chat.thread_stream_disconnected = true;
         chat.turn_lifecycle.admitted_turn_id = Some("admitted".into());
+        let saved = chat.capture_thread_input_state().unwrap();
+        assert_eq!(saved.input_turn_id.as_deref(), Some("admitted"));
         chat.update_task_running_state();
         chat.queue_user_message("next prompt".to_owned().into());
         let mut turn = app_server_turn(
@@ -312,6 +314,37 @@ async fn cloud_recovery_settles_an_admitted_turn_before_its_stream_start() {
         assert!(chat.maybe_send_next_queued_input());
         assert!(chat.queued_user_message_texts().is_empty());
     }
+}
+
+#[tokio::test]
+async fn cloud_connection_keeps_the_editable_draft_until_its_session_arrives() {
+    let (mut chat, _events, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let id = ThreadId::new();
+    chat.begin_cloud_connection(id, /*thread_name*/ None);
+    let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+    assert_matches!(chat.handle_key_event(alt_v), KeyEventAction::None);
+    chat.handle_paste("abc".into());
+    chat.handle_key_event(KeyCode::Enter.into());
+    let popup = render_bottom_popup(&chat, /*width*/ 80);
+    let hint = popup.lines().find(|line| line.contains("Cloud")).unwrap();
+    insta::assert_snapshot!(hint.trim(), @"Connecting to Cloud…");
+    chat.fail_cloud_connection();
+    chat.handle_key_event(KeyCode::Tab.into());
+    chat.handle_thread_session_quiet(super::app_server::configured_thread_session(ThreadId::new()));
+    chat.bottom_pane.question_editor();
+    chat.pause_unavailable_thread();
+    chat.handle_thread_session_quiet(super::app_server::configured_thread_session(id));
+    chat.handle_key_event(KeyCode::Enter.into());
+    chat.finish_cloud_connection(ThreadId::new());
+    assert!(chat.cloud_connection_pending());
+    assert!(!chat.bottom_pane.question_editor().delivery_enabled);
+    chat.finish_cloud_connection(id);
+    assert!(chat.bottom_pane.question_editor().delivery_enabled);
+    assert!(!chat.cloud_connection_pending());
+    assert_eq!(chat.composer_draft_snapshot().text, "abc");
+    assert_no_submit_op(&mut ops);
+    chat.handle_key_event(KeyCode::Enter.into());
+    next_submit_op(&mut ops);
 }
 
 #[tokio::test]
@@ -1832,7 +1865,7 @@ async fn plugin_mention_does_not_suppress_same_name_skill() {
         text: "@foo $foo".to_string(),
         local_images: Vec::new(),
         remote_image_urls: Vec::new(),
-        text_elements: Vec::new(),
+        text_elements: vec![TextElement::new((0..4).into(), Some("@foo".into()))],
         mention_bindings: vec![MentionBinding {
             sigil: '@',
             mention: "foo".to_string(),
@@ -1843,23 +1876,60 @@ async fn plugin_mention_does_not_suppress_same_name_skill() {
     let Op::UserTurn { items, .. } = next_submit_op(&mut op_rx) else {
         panic!("expected Op::UserTurn");
     };
+    let plugin = "plugin://app-0123456789abcdef0123456789abcdef@test";
+    let link = format!("[@foo]({plugin})");
     assert_eq!(
         items,
         vec![
             UserInput::Text {
-                text: "@foo $foo".to_string(),
-                text_elements: Vec::new(),
+                text: format!("{link} $foo"),
+                text_elements: vec![
+                    TextElement::new((0..link.len()).into(), Some("@foo".into())).into(),
+                ],
             },
             UserInput::Skill {
                 name: "foo".to_string(),
                 path: skill_path.to_path_buf(),
             },
-            UserInput::Mention {
-                name: "foo".to_string(),
-                path: "plugin://app-0123456789abcdef0123456789abcdef@test".to_string(),
-            },
         ]
     );
+
+    // Surplus spans are ambiguous only when multiple native targets share the label.
+    let skill = skill_path.to_string_lossy();
+    for connector in [false, true] {
+        let mut repeated = items.clone();
+        repeated[0] = UserInput::Text {
+            text: format!("$foo $foo $foo $foo {link}"),
+            text_elements: [5..9, 10..14, 15..19, 20..20 + link.len()]
+                .map(|range| TextElement::new(range.into(), Some("$foo".into())).into())
+                .into(),
+        };
+        let mut expected = vec![(5, skill.as_ref())];
+        if connector {
+            repeated.push(UserInput::Mention {
+                name: "foo".into(),
+                path: "app://foo".into(),
+            });
+            expected.push((10, "app://foo"));
+        } else {
+            expected.extend([(10, skill.as_ref()), (15, skill.as_ref())]);
+        }
+        expected.push((20, plugin));
+        let (mut chat, _events, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        chat.thread_id = Some(ThreadId::new());
+        let replay = ReplayKind::ResumeInitialMessages;
+        replay_user_message_inputs(&mut chat, "user-2", repeated, replay);
+        chat.handle_key_event(KeyCode::Up.into());
+        let draft = chat.bottom_pane.composer_draft_snapshot();
+        assert_eq!(draft.text_elements.len(), draft.mention_bindings.len());
+        let selected = draft
+            .text_elements
+            .iter()
+            .zip(&draft.mention_bindings)
+            .map(|(e, b)| (e.byte_range.start, b.path.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(selected, expected);
+    }
 }
 
 #[tokio::test]
@@ -2875,6 +2945,7 @@ async fn cloud_follow_up_returns_to_draft_when_either_interrupt_succeeds() {
             ));
         }
         chat.queue_user_message("after both interrupts".to_owned().into());
+        chat.input_queue.recovered_queue = true;
         chat.replay_cloud_recovery(
             turns,
             Some("second"),
@@ -2884,8 +2955,31 @@ async fn cloud_follow_up_returns_to_draft_when_either_interrupt_succeeds() {
         );
         assert_eq!(chat.composer_text_with_pending(), "before both interrupts");
         assert_eq!(chat.queued_user_message_texts(), ["after both interrupts"]);
+        assert!(chat.input_queue.recovered_queue);
         assert_no_submit_op(&mut ops);
     }
+}
+
+#[tokio::test]
+async fn rejected_cloud_follow_up_keeps_the_new_draft_separate() {
+    let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_params_mode = crate::ThreadParamsMode::Cloud;
+    chat.input_queue.pending_user_message_client_id = Some("A".into());
+    chat.safety_buffering_prompt = Some("!first".to_string().into());
+    chat.handle_paste("unfinished".into());
+    chat.handle_key_event(KeyCode::Left.into());
+    let before = chat.composer_draft_snapshot();
+
+    chat.restore_rejected_user_message("A", "Prompt not sent.".into());
+
+    assert_eq!(chat.composer_draft_snapshot(), before);
+    assert_eq!(chat.queued_user_message_texts(), ["!first"]);
+    let queued = &chat.input_queue.queued_user_messages[0];
+    assert_eq!(queued.delivery, MessageDelivery::Unsent);
+    assert!(queued.has_literal_prefix_on_recall());
+    assert!(chat.input_queue.recovered_queue);
+    assert!(!chat.maybe_send_next_queued_input());
+    assert_no_submit_op(&mut ops);
 }
 
 #[tokio::test]
@@ -2911,6 +3005,7 @@ async fn resumed_steers_reconcile_by_client_id_and_hold_unmatched_admissions() {
     chat.input_queue
         .queued_user_message_history_records
         .push_back(UserMessageHistoryRecord::UserMessageText);
+    let pending = chat.input_queue.pending_steers.clone();
     let mut input = chat
         .capture_thread_input_state()
         .expect("saved session input");
@@ -2931,6 +3026,54 @@ async fn resumed_steers_reconcile_by_client_id_and_hold_unmatched_admissions() {
     );
     assert!(!chat.maybe_send_next_queued_input());
     assert_no_submit_op(&mut op_rx);
+
+    let id = chat.thread_id.unwrap();
+    chat.begin_cloud_connection(id, /*thread_name*/ None);
+    chat.input_queue.pending_steers = pending;
+    chat.handle_paste("editing".into());
+    let draft = chat.composer_draft_snapshot();
+    let status = AppServerTurnStatus::Interrupted;
+    let earlier = app_server_turn(
+        "old", status, /*duration_ms*/ None, /*error*/ None,
+    );
+    chat.replay_thread_turns(vec![earlier], ReplayKind::ThreadSnapshot);
+    assert_eq!(chat.input_queue.pending_steers.len(), 2);
+    chat.thread_stream_disconnected = true;
+    // The user pressed Esc, but both steers can still commit.
+    chat.input_queue.submit_pending_steers_after_interrupt = true;
+    chat.record_cloud_interrupt("finished");
+    chat.reconcile_cloud_input(&["unmatched".into()]);
+    chat.restore_interrupted_cloud_queue(&[]);
+    chat.finish_cloud_connection(id);
+    let queued = chat.queued_user_message_texts();
+    assert_eq!(queued, ["same text", "next draft"]);
+    assert!(chat.input_queue.has_unconfirmed_messages());
+    chat.thread_params_mode = crate::ThreadParamsMode::Cloud;
+    let recall = KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT);
+    chat.input_queue.recovered_queue = false;
+    chat.thread_stream_disconnected = true;
+    chat.handle_key_event(recall);
+    assert_eq!(chat.composer_draft_snapshot(), draft);
+    assert_eq!(chat.queued_user_message_texts(), queued);
+    chat.thread_stream_disconnected = false;
+    chat.input_queue.recovered_queue = true;
+    chat.reconcile_recovered_messages(&["confirmed".into()]);
+    assert_eq!(chat.queued_user_message_texts(), ["next draft"]);
+    assert!(chat.input_queue.recovered_queue);
+    assert_eq!(chat.composer_draft_snapshot(), draft);
+    assert!(!chat.maybe_send_next_queued_input());
+
+    for recovered_answers in [false, true] {
+        chat.input_queue.recovered_queue = !recovered_answers;
+        chat.input_queue.recovered_answers = recovered_answers;
+        chat.handle_key_event(recall);
+        assert_eq!(chat.composer_draft_snapshot(), draft);
+        assert_eq!(chat.queued_user_message_texts(), ["next draft"]);
+    }
+    chat.bottom_pane
+        .set_composer_text(String::new(), Vec::new(), Vec::new());
+    chat.handle_key_event(recall);
+    assert_eq!(chat.composer_text_with_pending(), "next draft");
 }
 
 #[tokio::test]
@@ -2976,10 +3119,12 @@ async fn restore_thread_input_state_applies_running_state_policy() {
         submit_pending_steers_after_interrupt: true,
         current_collaboration_mode: chat.current_collaboration_mode.clone(),
         active_collaboration_mask: chat.active_collaboration_mask.clone(),
+        effort_before_persistent: chat.effort_before_persistent.clone(),
         plan_mode_reasoning_effort: chat.config.plan_mode_reasoning_effort.clone(),
         status_surface_overrides: StatusSurfaceOverrides::default(),
         task_running: true,
         agent_turn_running: true,
+        input_turn_id: None,
     };
     chat.restore_thread_input_state(
         Some(input_state.clone()),
@@ -3346,6 +3491,29 @@ fn task_and_plugin_mentions_with_same_name_keep_prompt_order() {
     assert_eq!(
         mention_bindings_from_user_inputs(&split_items),
         mention_bindings_from_user_inputs(&items)
+    );
+
+    // Either old selection could have lost its ID. Only the explicit link is unambiguous.
+    let linked = "[@same](plugin://other@test)";
+    let ambiguous = [
+        UserInput::Text {
+            text: format!("@same @same {linked}"),
+            text_elements: [0..5, 6..11, 12..12 + linked.len()]
+                .map(|range| TextElement::new(range.into(), Some("@same".into())).into())
+                .into(),
+        },
+        items[1].clone(),
+    ];
+    assert_eq!(
+        recalled_mentions(&ambiguous),
+        (
+            vec![MentionBinding {
+                sigil: '@',
+                mention: "same".into(),
+                path: "plugin://other@test".into(),
+            }],
+            vec![TextElement::new((12..17).into(), Some("@same".into()))],
+        )
     );
 
     let prefix = "Context mentions @second.\n## My request for Codex:\n";
@@ -4080,6 +4248,10 @@ fn image_preparation_keeps_input_responsive_and_preserves_pending_input() {
                     assert!(reconnecting.contains("Reconnecting to server…"));
                     assert!(!reconnecting.contains("1h"));
                     chat.reconnect_failed(/*can_retry*/ true);
+                    chat.handle_disconnected_view_key(
+                        KeyCode::Esc.into(),
+                        /*activation_key*/ None,
+                    );
                     assert_eq!(chat.bottom_pane.composer_text(), "describe");
                     assert_eq!(
                         chat.bottom_pane.composer_draft_snapshot().local_images,

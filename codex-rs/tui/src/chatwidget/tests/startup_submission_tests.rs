@@ -21,24 +21,26 @@ async fn host_switch_snapshot_preserves_buffered_typing() {
 
 #[tokio::test]
 async fn initial_prompt_recall_precedes_cross_session_history() {
-    for submit_follow_up in [false, true] {
+    for (prompt, recalled, submit_follow_up) in
+        [("/goal", " /goal", false), ("CURRENT_A", "CURRENT_A", true)]
+    {
         let (mut chat, mut events, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
         let thread_id = ThreadId::new();
         chat.thread_id = Some(thread_id);
         chat.bottom_pane
             .set_history_metadata(thread_id, /*log_id*/ 7, /*entry_count*/ 1);
         chat.initial_user_message =
-            create_initial_user_message(Some("CURRENT_A".into()), Vec::new(), Vec::new());
+            create_initial_user_message(Some(prompt.into()), Vec::new(), Vec::new());
 
         chat.submit_initial_user_message_if_pending();
         chat.submit_initial_user_message_if_pending();
         assert_matches!(next_submit_op(&mut ops), Op::UserTurn { items, .. }
-            if items == vec![UserInput::Text { text: "CURRENT_A".into(), text_elements: Vec::new() }]);
+            if items == vec![UserInput::Text { text: prompt.into(), text_elements: Vec::new() }]);
         assert_no_submit_op(&mut ops);
         handle_turn_started(&mut chat, "initial");
         handle_turn_completed(&mut chat, "initial", /*duration_ms*/ None);
 
-        let mut expected = vec!["CURRENT_A"];
+        let mut expected = vec![recalled];
         if submit_follow_up {
             chat.handle_paste("CURRENT_B".into());
             chat.handle_key_event(KeyCode::Enter.into());
@@ -451,6 +453,27 @@ async fn voice_shortcut_cancels_startup_submission_before_app_dispatch() -> colo
     );
     server.shutdown().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn connecting_task_steers_once_after_admission() {
+    let (mut chat, _events, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let id = ThreadId::new();
+    chat.app_event_tx = chat
+        .app_event_tx
+        .for_widget(Some(crate::backend_id::BackendId::new()));
+    let login = std::sync::Arc::new(());
+    chat.cloud_task_login = std::sync::Arc::downgrade(&login);
+    chat.begin_cloud_connection(id, /*thread_name*/ None);
+    chat.handle_paste("steer".into());
+    chat.handle_key_event(KeyCode::Enter.into());
+    chat.thread_id = Some(id);
+    chat.on_task_started();
+    chat.finish_cloud_connection(id);
+    chat.restore_startup_input_when_ready(&mut None, &mut false);
+    next_submit_op(&mut ops);
+    chat.restore_startup_input_when_ready(&mut None, &mut false);
+    assert_no_submit_op(&mut ops);
 }
 
 #[tokio::test]

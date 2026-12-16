@@ -426,6 +426,7 @@ mod turn_lifecycle;
 mod turn_runtime;
 use self::turn_lifecycle::SteerHint;
 use self::turn_lifecycle::TurnLifecycleState;
+pub(crate) use turn_runtime::is_bio_policy_error;
 mod usage;
 mod user_messages;
 mod working_directory;
@@ -459,6 +460,8 @@ use self::user_messages::user_message_display_for_history;
 use self::user_messages::user_message_for_restore;
 use self::user_messages::user_message_preview_text;
 mod warnings;
+#[path = "recap/mod.rs"]
+pub(crate) mod year_recap;
 use self::warnings::WarningDisplayState;
 pub(crate) use crate::branch_summary::StatusLineGitSummary;
 use crate::streaming::chunking::AdaptiveChunkingPolicy;
@@ -555,6 +558,7 @@ pub(crate) enum PendingCloudStatus {
 /// active work, arming the double-press quit shortcut, and requesting shutdown-first exit.
 pub(crate) struct ChatWidget {
     pub(crate) bidi_layout: bool,
+    pub(crate) model_welcome: Option<crate::app::ModelWelcome>,
     pub(crate) empty_state_animation:
         std::cell::RefCell<crate::empty_state_animation::EmptyStateAnimation>,
     /// Saved thread preference. A model that requires Daybreak overrides this for its turns.
@@ -577,6 +581,8 @@ pub(crate) struct ChatWidget {
     current_collaboration_mode: CollaborationMode,
     /// The currently active collaboration mask, if any.
     active_collaboration_mask: Option<CollaborationModeMask>,
+    /// Chat-local return choices for the independent Plan and Default effort selectors.
+    effort_before_persistent: HashMap<ModeKind, ReasoningEffortConfig>,
     has_chatgpt_account: bool,
     pub(crate) requires_openai_auth: bool,
     has_codex_backend_auth: bool,
@@ -649,6 +655,7 @@ pub(crate) struct ChatWidget {
     security_setup_presented: bool,
     security_setup_identity: Option<crate::security_setup::Identity>,
     security_setup_dismissed: bool,
+    year_recap: Option<year_recap::State>,
     automatic_model_switch_state: backend_banners::AutomaticModelSwitchState,
     backend_banner_notice_model: Option<String>,
     // Remember the account's Reserve entry notice across chats and transient banner refreshes.
@@ -735,6 +742,10 @@ pub(crate) struct ChatWidget {
     #[cfg(test)]
     pet_image_support_override: Option<crate::pets::PetImageSupport>,
     thread_id: Option<ThreadId>,
+    /// Selected Cloud thread before its first session arrives. Keep the configured ID
+    /// empty so startup and queued input continue to wait for server settings.
+    pending_cloud_thread: Option<ThreadId>,
+    pub(crate) cloud_task_login: std::sync::Weak<()>,
     thread_name: Option<String>,
     thread_rename_block_message: Option<String>,
     active_side_conversation: bool,
@@ -747,7 +758,7 @@ pub(crate) struct ChatWidget {
     read_only_thread: Option<ReadOnlyThread>,
     pub(crate) read_only_history: bool,
     thread_settings_confirmed: bool,
-    confirmed_permissions: Option<Arc<crate::session_state::ConfirmedPermissions>>,
+    pub(crate) confirmed_permissions: Option<Arc<crate::session_state::ConfirmedPermissions>>,
     provider_error: Option<codex_app_server_protocol::ModelProviderError>,
     /// Covers both queued and executing forks so repeated shortcuts cannot queue another one.
     pub(crate) fork_in_progress: bool,
@@ -779,6 +790,8 @@ pub(crate) struct ChatWidget {
     safety_buffering_source: UserMessageSource,
     /// Main chat-surface bindings resolved from `tui.keymap.chat`.
     chat_keymap: ChatKeymap,
+    /// Whether a second host is listening, independent of whether the current draft can switch.
+    pub(crate) has_alternate_backend: bool,
     new_backend_label: Option<String>,
     cloud_environment_name: Option<String>,
     /// Whether the preset submenu owns the next key.
@@ -1046,9 +1059,11 @@ impl ChatWidget {
     pub(crate) fn open_feedback(&mut self, mode: crate::ThreadParamsMode) {
         use crate::ThreadParamsMode;
         let unavailable = match mode {
-            ThreadParamsMode::Cloud => "Feedback is unavailable in Cloud threads.",
-            ThreadParamsMode::Remote if !self.config.feedback_enabled => {
+            ThreadParamsMode::Remote | ThreadParamsMode::Cloud if !self.config.feedback_enabled => {
                 "Feedback uploads are disabled, and saving a ZIP requires a local app server."
+            }
+            ThreadParamsMode::Cloud if self.thread_id.is_none() => {
+                "Open a Cloud thread to send feedback."
             }
             _ => {
                 return self.show_selection_view(crate::bottom_pane::feedback_selection_params(
@@ -1062,7 +1077,7 @@ impl ChatWidget {
     pub(crate) fn open_feedback_note(
         &mut self,
         category: crate::app_event::FeedbackCategory,
-        include_logs: bool,
+        consent: crate::app_event::FeedbackConsent,
         feedback_audience: crate::bottom_pane::FeedbackAudience,
         can_save: bool,
     ) {
@@ -1070,7 +1085,7 @@ impl ChatWidget {
             category,
             self.turn_lifecycle.last_turn_id.clone(),
             self.app_event_tx.clone(),
-            include_logs,
+            consent,
             self.config.feedback_enabled.then_some(feedback_audience),
             can_save,
         );
@@ -1117,8 +1132,24 @@ impl ChatWidget {
     pub(crate) fn open_feedback_consent(
         &mut self,
         category: crate::app_event::FeedbackCategory,
-        can_save: bool,
+        mode: crate::ThreadParamsMode,
     ) {
+        if mode == crate::ThreadParamsMode::Cloud {
+            if let Some(id) = self.thread_id
+                && self.config.feedback_enabled
+            {
+                let view = crate::bottom_pane::CloudFeedbackConsentView::new(
+                    category,
+                    id,
+                    self.app_event_tx.clone(),
+                    self.bottom_pane.list_keymap(),
+                );
+                self.show_bottom_pane_view(Box::new(view));
+            } else {
+                self.open_feedback(mode);
+            }
+            return;
+        }
         let snapshot = self.feedback.snapshot(self.thread_id);
         #[cfg(target_os = "windows")]
         let include_windows_sandbox_log =
@@ -1135,7 +1166,7 @@ impl ChatWidget {
             self.thread_id
                 .map(|thread_id| format!("auto-review-rollout-{thread_id}.jsonl")),
             include_windows_sandbox_log,
-            can_save,
+            mode == crate::ThreadParamsMode::Embedded,
             snapshot.feedback_diagnostics(),
         );
         self.bottom_pane.show_selection_view(params);
@@ -1768,6 +1799,10 @@ impl ChatWidget {
         self.request_redraw();
     }
 
+    pub(crate) fn on_mcp_server_names(&mut self, id: uuid::Uuid, names: Option<Vec<String>>) {
+        self.bottom_pane.on_mcp_server_names(id, names);
+    }
+
     /// Forward file-search results to the bottom pane.
     pub(crate) fn apply_file_search_result(&mut self, query: String, matches: Vec<FileMatch>) {
         self.bottom_pane.on_file_search_result(query, matches);
@@ -1951,6 +1986,11 @@ impl ChatWidget {
         self.bottom_pane.queued_prompt_needs_draw()
     }
 
+    /// Keep stale input blocked while a pending terminal drain defers the frame.
+    pub(crate) fn begin_prompt_draw(&mut self) {
+        self.bottom_pane.archive_prompt_needs_redraw = false;
+    }
+
     pub(crate) fn show_esc_backtrack_hint(&mut self) {
         self.bottom_pane.show_esc_backtrack_hint();
     }
@@ -1972,7 +2012,7 @@ impl ChatWidget {
         T: Into<AppCommand>,
     {
         let op: AppCommand = op.into();
-        if self.rejects_misalignment_policy_op(&op) {
+        if self.cloud_connection_pending() || self.rejects_misalignment_policy_op(&op) {
             return false;
         }
         if self.blocks_direct_input
@@ -2126,7 +2166,7 @@ impl ChatWidget {
     }
 
     pub(crate) fn thread_id(&self) -> Option<ThreadId> {
-        self.thread_id
+        self.thread_id.or(self.pending_cloud_thread)
     }
 
     pub(crate) fn thread_name(&self) -> Option<String> {

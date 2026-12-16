@@ -7,12 +7,10 @@
 use std::error::Error;
 use std::path::Path;
 
-use codex_network_proxy::ManagedNetworkSandboxContext;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result;
-use codex_protocol::protocol::FileSystemSandboxPolicy;
-use codex_protocol::protocol::NetworkSandboxPolicy;
+use codex_protocol::models::PermissionProfile;
 
 #[path = "seccomp.rs"]
 mod original;
@@ -20,29 +18,20 @@ mod original;
 mod termux_read_only_seccomp;
 
 pub(crate) use original::ProxyRouting;
-pub(crate) use original::is_termux_prefix;
+pub(crate) use original::apply_seccomp_to_current_thread;
+use original::is_termux_prefix;
 
-pub(crate) fn apply_sandbox_policies_to_current_thread(
-    file_system_sandbox_policy: &FileSystemSandboxPolicy,
-    network_sandbox_policy: NetworkSandboxPolicy,
-    cwd: &Path,
-    apply_landlock_fs: bool,
-    managed_network: Option<&ManagedNetworkSandboxContext>,
-    proxy_routing: Option<ProxyRouting>,
-) -> Result<()> {
-    match original::apply_sandbox_policies_to_current_thread(
-        file_system_sandbox_policy,
-        network_sandbox_policy,
-        cwd,
-        apply_landlock_fs,
-        managed_network,
-        proxy_routing,
-    ) {
-        Err(error)
-            if apply_landlock_fs
-                && is_termux_environment()
-                && error_contains_errno(&error, libc::ENOSYS) =>
-        {
+pub(crate) fn install_termux_read_only() -> Result<()> {
+    crate::termux_socket_isolation::install_on_current_thread()?;
+    let (filesystem, network) = PermissionProfile::read_only().to_runtime_permissions();
+    apply_seccomp_to_current_thread(
+        &filesystem,
+        network,
+        /*managed_network*/ None,
+        /*proxy_routing*/ None,
+    )?;
+    match original::install_termux_landlock() {
+        Err(error) if error_contains_errno(&error, libc::ENOSYS) => {
             eprintln!(
                 "codex-linux-sandbox: Android hid Landlock from the Termux app; enforcing the fail-closed global read-only filesystem policy with seccomp"
             );
@@ -53,7 +42,7 @@ pub(crate) fn apply_sandbox_policies_to_current_thread(
     }
 }
 
-fn is_termux_environment() -> bool {
+pub(crate) fn is_termux_environment() -> bool {
     std::env::var_os("PREFIX")
         .as_deref()
         .is_some_and(|prefix| is_termux_prefix(Path::new(prefix)))

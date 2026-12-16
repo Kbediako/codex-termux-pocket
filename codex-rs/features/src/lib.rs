@@ -129,6 +129,8 @@ pub enum Feature {
     CodexHooks,
     /// Store CLI auth in the encrypted local secrets backend when keyring storage is selected.
     SecretAuthStorage,
+    /// Allow managing multiple saved ChatGPT logins.
+    ChatgptAccountSwitching,
 
     /// Automatically start the shared local daemon for eligible interactive launches.
     DaemonAutoStart,
@@ -219,6 +221,8 @@ pub enum Feature {
     WebSearchIndexedDefault,
     /// Expose the extension-backed standalone web search tool.
     StandaloneWebSearch,
+    /// Prefer Search MCP for eligible local CLI thread launches.
+    PreferSearchMcp,
     /// Request the legacy Landlock mode of the Linux sandbox.
     UseLegacyLandlock,
     /// Experimental shell snapshotting.
@@ -233,7 +237,7 @@ pub enum Feature {
     DeferredExecutor,
     /// Describe each selected environment's filesystem and permissions separately.
     PerEnvironmentContext,
-    /// Keep environment IDs in the prompt and expose details through the info tool.
+    /// Removed compatibility flag. Environment context deferral is controlled by the model catalog.
     DeferEnvironmentContext,
     /// Describe uniform workspace-write permissions without repeating paths or nested XML.
     CompactFilesystemContext,
@@ -471,6 +475,10 @@ pub enum Feature {
     OmitSkillDescriptions,
     /// Show only the root alias for host skills with a predictable relative path.
     CompressSkillPaths,
+    /// Resolve skill names and bundled resources across host, Cloud, and executor.
+    HostSkillsRead,
+    /// Advertise host skill names without filesystem paths in the model prompt.
+    PathlessHostSkills,
     /// Removed compatibility flag for shadow skill ranking.
     SkillSearch,
     /// Append skill additions and edits within a cumulative context budget.
@@ -844,7 +852,10 @@ impl Features {
                     self.record_legacy_usage_force("features.transcript_v2", Feature::TranscriptV2);
                     continue;
                 }
-                "tui_app_server" | "worktrees" | "realtime_conversation" => {
+                "tui_app_server"
+                | "worktrees"
+                | "realtime_conversation"
+                | "defer_environment_context" => {
                     continue;
                 }
                 "undo" => {
@@ -1280,12 +1291,8 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::TuiMultiBackend,
         key: "tui_multi_backend",
-        stage: Stage::Experimental {
-            name: "Local and Cloud tasks",
-            menu_description: "Restart locally. /agents shows Cloud if available.",
-            announcement: "",
-        },
-        default_enabled: false,
+        stage: Stage::Stable,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::TuiExtensionsStatusLine,
@@ -1335,6 +1342,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "sleep_tool",
         stage: Stage::Stable,
         default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::ChatgptAccountSwitching,
+        key: "chatgpt_account_switching",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::SecretAuthStorage,
@@ -1409,7 +1422,7 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::DeferEnvironmentContext,
         key: "defer_environment_context",
-        stage: Stage::UnderDevelopment,
+        stage: Stage::Removed,
         default_enabled: false,
     },
     FeatureSpec {
@@ -1593,6 +1606,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        id: Feature::PreferSearchMcp,
+        key: "prefer_search_mcp",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
         id: Feature::StandaloneWebSearch,
         key: "standalone_web_search",
         stage: Stage::UnderDevelopment,
@@ -1649,8 +1668,8 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::ExternalAgentMemoryImport,
         key: "external_agent_memory_import",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
+        stage: Stage::Stable,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::LocalThreadStoreCompression,
@@ -2347,6 +2366,18 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::CompressSkillPaths,
         key: "compress_skill_paths",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::HostSkillsRead,
+        key: "host_skills_read",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::PathlessHostSkills,
+        key: "pathless_host_skills",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },

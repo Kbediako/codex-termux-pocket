@@ -80,8 +80,8 @@ impl ChatWidget {
         self.bottom_pane.prepare_composer_mouse(event)
     }
 
-    pub(crate) fn agents_navigation_key_available(&self) -> bool {
-        self.bottom_pane.agents_navigation_key_available()
+    pub(crate) fn agents_navigation_key_available(&self, key: KeyEvent) -> bool {
+        self.bottom_pane.agents_navigation_key_available(key)
     }
 
     pub(crate) fn cancel_vim_count(&mut self) {
@@ -134,6 +134,12 @@ impl ChatWidget {
         guard: crate::activation_key_guard::ActivationKeyGuard,
     ) {
         self.bottom_pane.view_transition_key_guard = Some(guard);
+    }
+
+    pub(crate) fn resume_task_input(&mut self) {
+        if let Some(guard) = &mut self.bottom_pane.view_transition_key_guard {
+            guard.resume_task_input(Instant::now());
+        }
     }
 
     pub(crate) fn protect_modal_from_held_activation_key(&mut self, now: Instant) {
@@ -223,6 +229,10 @@ impl ChatWidget {
         key_event: KeyEvent,
         activation_key: Option<crate::key_hint::KeyBinding>,
     ) -> KeyEventAction {
+        if self.cloud_connection_pending() && !self.bottom_pane.has_active_view() {
+            let mode = crate::bottom_pane::RestrictedInputMode::DraftHandoff;
+            return self.handle_restricted_key(key_event, mode);
+        }
         if self.handle_quick_dial_menu(key_event) {
             return KeyEventAction::None;
         }
@@ -333,6 +343,14 @@ impl ChatWidget {
                 kind: KeyEventKind::Press,
                 ..
             } if modifiers.contains(KeyModifiers::CONTROL) && c.eq_ignore_ascii_case(&'c') => {
+                if self.active_view_is(crate::bottom_pane::ARCHIVE_CONFIRMATION_VIEW_ID) {
+                    self.set_view_transition_key_guard(
+                        crate::activation_key_guard::ActivationKeyGuard::for_task_action(
+                            KeyBinding::from_event(key_event),
+                            Instant::now(),
+                        ),
+                    );
+                }
                 self.on_ctrl_c();
                 return KeyEventAction::None;
             }
@@ -363,6 +381,9 @@ impl ChatWidget {
             && (self.has_queued_follow_up_messages() || self.pending_image_submission.is_some())
             && self.bottom_pane.no_modal_or_popup_active()
         {
+            if self.block_recovered_recall() {
+                return KeyEventAction::None;
+            }
             if let Some(composer) = self.pop_latest_queued_composer_state() {
                 self.restore_composer_state(composer);
                 self.refresh_startup_recovery();
@@ -553,6 +574,10 @@ impl ChatWidget {
         self.request_redraw();
     }
 
+    pub(crate) fn take_active_view(&mut self, view_id: &str) -> Option<Box<dyn BottomPaneView>> {
+        self.bottom_pane.take_active_view(view_id)
+    }
+
     pub(crate) fn replace_bottom_pane_view_if_present(
         &mut self,
         view_id: &'static str,
@@ -582,12 +607,28 @@ impl ChatWidget {
         self.bottom_pane.shortcut_overlay_visible()
     }
 
-    pub(crate) fn handle_shortcut_view_key(&mut self, key: KeyEvent) -> bool {
-        self.bottom_pane.handle_shortcut_view_key(key)
+    pub(crate) fn shortcut_guide_is_keyboard(&self) -> bool {
+        self.bottom_pane.shortcut_guide_is_keyboard()
+    }
+
+    pub(crate) fn handle_shortcut_guide_event(
+        &mut self,
+        event: &crate::tui::TuiEvent,
+        guide_owns_input: bool,
+    ) -> bool {
+        self.bottom_pane
+            .handle_shortcut_guide_event(event, guide_owns_input)
     }
 
     pub(crate) fn no_modal_or_popup_active(&self) -> bool {
         self.bottom_pane.no_modal_or_popup_active()
+    }
+
+    pub(crate) fn complete_deferred_mention(&mut self) {
+        if !self.is_read_only_view() {
+            self.bottom_pane.complete_deferred_mention();
+            self.request_redraw();
+        }
     }
 
     pub(crate) fn completion_can_yield_focus(&self) -> bool {

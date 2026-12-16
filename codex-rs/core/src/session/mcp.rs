@@ -582,6 +582,17 @@ impl Session {
             .map_err(|_| CodexErr::TurnAborted)?;
         self.reconcile_mcp_runtime(captured_executor_discovery_v2)
             .await;
+        // The refresh permit serializes retries with publication and binding capture.
+        struct FirstMcpCapture;
+        if is_active_regular_turn
+            && turn_context
+                .extension_data
+                .insert_if(FirstMcpCapture, |seen| seen.is_none())
+        {
+            AuthStorageOriginator::from_client_name(&turn_context.originator)
+                .scope(self.services.mcp_runtime.retry_failed_http_startups())
+                .await;
+        }
         let search_model = (turn_context.config.use_search_mcp == Some(true)
             && turn_context.apps_enabled()
             && crate::search_mcp::check_web_run_policy(&turn_context.config).is_ok())
@@ -790,7 +801,12 @@ impl Session {
         self.mcp_elicitation_lifecycle_handle
             .get_or_init(|| {
                 let elicitations = self.services.elicitations.clone();
-                codex_mcp::ElicitationLifecycle::new(move || elicitations.register())
+                codex_mcp::ElicitationLifecycle::with_policy(move |policy| match policy {
+                    codex_mcp::ElicitationPolicy::BlockToolResults => elicitations.register(),
+                    codex_mcp::ElicitationPolicy::KeepTurnOpenOnSteer => {
+                        elicitations.register_retained()
+                    }
+                })
             })
             .clone()
     }

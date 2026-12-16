@@ -89,6 +89,8 @@ use codex_protocol::protocol::McpStartupFailureReason;
 use codex_protocol::protocol::McpStartupStatus;
 use codex_protocol::protocol::McpToolCallBeginEvent;
 use codex_protocol::protocol::Op;
+use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnSettingsUpdate;
 use codex_protocol::protocol::TurnSettingsUpdateOutcome;
@@ -118,6 +120,7 @@ use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::test_env;
 use core_test_support::test_codex::turn_permission_fields;
 use core_test_support::test_docker_container_name;
+use core_test_support::tracing::NamedTraceEvents;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_mcp_server;
 use http::StatusCode;
@@ -396,6 +399,7 @@ fn insert_mcp_server(
             tool_input_schema_max_bytes: None,
             omit_tools_from: None,
             disabled_reason: None,
+            upstream_url: None,
             startup_timeout_sec: Some(Duration::from_secs(10)),
             tool_timeout_sec: options.tool_timeout_sec,
             default_tools_approval_mode: None,
@@ -1864,15 +1868,17 @@ async fn shutdown_cancels_startup_prewarm_waiting_for_mcp_startup() -> anyhow::R
 
 #[derive(Clone, Copy, PartialEq)]
 enum PrewarmMcpScenario {
+    TurnDuringDiscovery,
     Responses,
     ResponsesLite,
     EagerSocketCloses,
 }
 
+#[test_case(PrewarmMcpScenario::TurnDuringDiscovery; "user turn arrives during tool discovery")]
 #[test_case(PrewarmMcpScenario::Responses; "responses")]
 #[test_case(PrewarmMcpScenario::ResponsesLite; "responses lite")]
 #[test_case(PrewarmMcpScenario::EagerSocketCloses; "prewarm reconnects when the eager socket closes")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn startup_prewarm_connects_before_delayed_mcp_tools_then_reuses_socket(
     scenario: PrewarmMcpScenario,
 ) -> anyhow::Result<()> {
@@ -1893,7 +1899,14 @@ async fn startup_prewarm_connects_before_delayed_mcp_tools_then_reuses_socket(
         responses::ev_assistant_message("message-1", "done"),
         responses::ev_completed("turn-1"),
     ];
-    let requests = vec![warmup_events, turn_events];
+    let turn_during_discovery = scenario == PrewarmMcpScenario::TurnDuringDiscovery;
+    let mut claimed =
+        turn_during_discovery.then(|| NamedTraceEvents::subscribe("codex.startup_prewarm.claimed"));
+    let requests = if turn_during_discovery {
+        vec![turn_events]
+    } else {
+        vec![warmup_events, turn_events]
+    };
     let connections = if close_eager_socket {
         // A connection without scripted requests closes as soon as it is accepted.
         vec![Vec::new(), requests]
@@ -1968,10 +1981,27 @@ async fn startup_prewarm_connects_before_delayed_mcp_tools_then_reuses_socket(
             "the eager socket must close before MCP discovery is released"
         );
     }
+    if let Some(claimed) = &mut claimed {
+        fixture.start_text_turn("hello").await?;
+        claimed.next().await?;
+    }
     std::fs::write(
         fixture.workspace_path("allow-prewarm-mcp-initialize"),
         b"ready",
     )?;
+    if turn_during_discovery {
+        core_test_support::wait_for_successful_turn(&fixture.codex).await;
+        assert_eq!(server.handshakes().len(), 1);
+        let requests = server.single_connection();
+        assert_eq!(requests.len(), 1);
+        let first = requests[0].body_json();
+        assert!(first.get("generate").is_none());
+        assert!(first.get("previous_response_id").is_none());
+        assert!(responses::namespace_child_tool(&first, "mcp__delayed_prewarm", "echo").is_some());
+        fixture.codex.shutdown_and_wait().await?;
+        server.shutdown().await;
+        return Ok(());
+    }
     wait_for_mcp_server(&fixture.codex, "delayed_prewarm").await?;
 
     let namespace = "mcp__delayed_prewarm";
@@ -2323,6 +2353,7 @@ async fn local_stdio_server_uses_runtime_fallback_cwd_when_config_omits_cwd() ->
     codex_skills_extension::install(&mut extensions, |config: &Config| {
         codex_skills_extension::SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            catalog_layout: config.skill_catalog_layout,
             catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
             omit_descriptions: false,
             max_context_tokens: config.skill_max_context_tokens,
@@ -3653,6 +3684,9 @@ async fn stdio_image_responses_are_sanitized_for_text_only_model() -> anyhow::Re
                 available_access_programs: None,
                 upgrade: None,
                 model_messages: None,
+                skill_catalog_layout: None,
+                defer_skill_tools: None,
+                short_skill_tool_descriptions: None,
                 include_skills_usage_instructions: false,
                 include_plugin_usage_instructions: false,
                 include_apps_usage_instructions: false,
@@ -3674,6 +3708,7 @@ async fn stdio_image_responses_are_sanitized_for_text_only_model() -> anyhow::Re
                 input_modalities: vec![InputModality::Text],
                 supports_search_tool: false,
                 deferred_message_user_tools: false,
+                defer_environment_context: false,
                 supports_experimental_context: false,
                 use_responses_lite: false,
                 supports_reasoning_effort_updates: false,
@@ -3688,6 +3723,7 @@ async fn stdio_image_responses_are_sanitized_for_text_only_model() -> anyhow::Re
                 multi_agent_tools_in_code_mode: None,
                 code_mode_all_tools_schema: None,
                 compress_skill_paths: None,
+                pathless_host_skills: None,
             }],
         },
     )
@@ -4437,6 +4473,66 @@ async fn streamable_http_configured_auth_precedes_chatgpt_auth() -> anyhow::Resu
     drop(configured_auth_fixture);
     configured_auth_server.shutdown().await;
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn next_turn_recovers_failed_http_startup_and_keeps_ready_server() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let model = responses::start_mock_server().await;
+    let recovering = MockServer::start().await;
+    let unavailable = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(503))
+        .expect(3..)
+        .mount_as_scoped(&recovering)
+        .await;
+    let healthy = MockServer::start().await;
+    let (_, startup) = AppsTestServer::mount_with_startup_control(&healthy).await?;
+    let endpoint = |server: &MockServer| format!("{}/api/codex/ps/mcp", server.uri());
+    let env = remote_aware_environment_id();
+    let servers = serde_json::from_value(json!({
+        "recovering": {"url": endpoint(&recovering), "environment_id": env},
+        "healthy": {"url": endpoint(&healthy), "environment_id": env},
+    }))?;
+    let mut fixture = test_codex()
+        .with_model_info_override("gpt-5.4", |model| model.supports_search_tool = false)
+        .with_config(move |config| {
+            config.mcp_optional_startup_grace = Duration::ZERO;
+            config.mcp_servers.set(servers).expect("test servers");
+        })
+        .build_with_auto_env(&model)
+        .await?;
+    // Keep the server offline through the first turn's catalog refresh.
+    let first = mount_sse_once(&model, responses::sse_completed("offline")).await;
+    fixture.submit_turn("show available tools").await?;
+    let tool = "calendar_create_event";
+    let request = first.single_request();
+    assert!(request.tool_by_name("mcp__recovering", tool).is_none());
+
+    drop(unavailable);
+    AppsTestServer::mount(&recovering).await?;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+
+    let next = mount_sse_once(&model, responses::sse_completed("ready")).await;
+    fixture.submit_turn("check again").await?;
+    let request = next.single_request();
+    assert!(request.tool_by_name("mcp__recovering", tool).is_some());
+    assert!(request.tool_by_name("mcp__healthy", tool).is_some());
+    assert_eq!(startup.initialize_attempts(), 1);
+
+    // The retry may have used new credentials. A subagent must fetch its own catalog.
+    recovering.reset().await;
+    let mut options = fixture.start_thread_options().await;
+    options.session_source = Some(SessionSource::SubAgent(SubAgentSource::Review));
+    fixture.codex = fixture.thread_manager.start_thread(options).await?.thread;
+    let child = mount_sse_once(&model, responses::sse_completed("child")).await;
+    fixture.submit_text_turn("show available tools").await?;
+    let request = child.single_request();
+    assert!(request.tool_by_name("mcp__recovering", tool).is_none());
+    assert!(request.tool_by_name("mcp__healthy", tool).is_some());
     Ok(())
 }
 

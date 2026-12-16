@@ -539,6 +539,9 @@ fn global_literal_basename_denies_survive_directory_moves() {
             workspace.join("late"),
             workspace.join("private"),
             workspace.join("directory").join(name),
+            workspace.join("directory/project/.scoped"),
+            workspace.join("directory/project/.scoped-ok"),
+            destination.join(".scoped"),
             destination.clone(),
         ] {
             fs::create_dir_all(path).expect("create fixture directory");
@@ -556,7 +559,42 @@ fn global_literal_basename_denies_survive_directory_moves() {
             workspace.join("alias"),
         )
         .expect("protected file alias");
-        let mut policy = restricted_write_policy(&[&workspace, &destination]);
+        let nested = workspace.join("vault/sub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("existing"), "original").unwrap();
+        std::os::unix::fs::symlink("vault", workspace.join("view")).unwrap();
+        let home = AbsolutePathBuf::from_absolute_path(&workspace).unwrap();
+        let redirected = workspace.join("redirected");
+        std::os::unix::fs::symlink(&nested, &redirected).unwrap();
+        // The name is beneath the denial, but its target has no independent write grant.
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let escape = workspace.join("view/escape");
+        std::os::unix::fs::symlink(&outside, &escape).unwrap();
+        let reopened = workspace.join("view/open");
+        fs::create_dir(&reopened).unwrap();
+        let mut policy =
+            restricted_write_policy(&[&workspace, &destination, &nested, &redirected, &reopened]);
+        let sub = workspace.join("branch/sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("existing"), "private").unwrap();
+        std::os::unix::fs::symlink("..", sub.join("up")).unwrap();
+        for (path, access) in [
+            (escape, FileSystemAccessMode::Write),
+            (sub.join("up"), FileSystemAccessMode::Deny),
+            (sub, FileSystemAccessMode::Read),
+        ] {
+            policy.entries.push(FileSystemSandboxEntry::new(
+                AbsolutePathBuf::from_absolute_path(path).unwrap().into(),
+                access,
+            ));
+        }
+        policy.entries.push(FileSystemSandboxEntry::new(
+            AbsolutePathBuf::from_absolute_path(workspace.join("view"))
+                .unwrap()
+                .into(),
+            FileSystemAccessMode::Deny,
+        ));
         policy.entries.push(FileSystemSandboxEntry::new(
             FileSystemPath::GlobPattern {
                 pattern: format!("/**/{name}"),
@@ -569,7 +607,13 @@ fn global_literal_basename_denies_survive_directory_moves() {
                 .into(),
             FileSystemAccessMode::Deny,
         ));
-        let args = create_seatbelt_command_args(CreateSeatbeltCommandArgsParams {
+        policy.entries.push(FileSystemSandboxEntry::new(
+            FileSystemPath::GlobPattern {
+                pattern: format!("{}/directory/**/.scoped", workspace.display()),
+            },
+            FileSystemAccessMode::Deny,
+        ));
+        let params = CreateSeatbeltCommandArgsParams {
             command: vec![
                 "/bin/sh".to_string(),
                 "-euc".to_string(),
@@ -581,6 +625,15 @@ denied() {
         exit 1
     fi
 }
+denied /bin/cat "$workspace/branch/sub/existing"
+denied /bin/cat "$workspace/redirected/existing"
+denied /bin/cat "$workspace/vault/sub/existing"
+for file in existing new; do
+    denied /bin/sh -c 'printf changed > "$1"' sh "$workspace/vault/sub/$file"
+done
+denied /usr/bin/touch "$workspace/../outside/file"
+printf allowed > "$workspace/vault/open/file"
+/bin/cat "$workspace/vault/open/file"
 /bin/mkdir "$workspace/empty"
 /bin/rmdir "$workspace/empty"
 /bin/mv "$workspace/staging" "$workspace/output"
@@ -588,6 +641,9 @@ denied() {
 denied /bin/cat "$workspace/protected/$name"
 denied /bin/cat "$workspace/alias"
 denied /bin/cat "$workspace/directory/$name/child"
+denied /bin/cat "$workspace/directory/project/.scoped/child"
+denied /usr/bin/touch "$workspace/directory/project/.scoped/new"
+/bin/cat "$workspace/directory/project/.scoped-ok/child" "$destination/.scoped/child"
 denied /bin/mv "$workspace/directory/$name" "$workspace/exposed-directory"
 denied /bin/mv "$workspace/protected/$name" "$workspace/exposed"
 denied /bin/rm "$workspace/protected/$name"
@@ -615,19 +671,34 @@ denied /bin/mv "$workspace" "$destination/workspace"
             managed_network: None,
 
             extra_allow_unix_sockets: &[],
-        })
+        };
+        let args = create_seatbelt_command_args_with_profile(
+            params,
+            MacosSeatbeltProfile::Process,
+            Some(&home),
+        )
         .expect("generate full Seatbelt policy");
         // The generated policy must also protect matches absent during preparation.
         fs::write(workspace.join("late").join(name), "late secret").expect("late protected file");
+        for path in [
+            workspace.join("directory/project/.scoped/child"),
+            workspace.join("directory/project/.scoped-ok/child"),
+            destination.join(".scoped/child"),
+        ] {
+            fs::write(path, "fixture").expect("create scoped glob fixture");
+        }
         let output = Command::new(MACOS_PATH_TO_SEATBELT_EXECUTABLE)
             .args(args)
             .output()
             .expect("execute generated policy");
         assert!(output.status.success(), "{name}: {output:?}");
+        assert!(!outside.join("file").exists());
         for (path, contents) in [
             (destination.join("moved").join(name), "secret"),
             (destination.join("late").join(name), "late secret"),
             (workspace.join("private/config.json"), "config"),
+            (nested.join("existing"), "original"),
+            (reopened.join("file"), "allowed"),
         ] {
             assert_eq!(fs::read_to_string(path).expect("preserved file"), contents);
         }
@@ -2027,20 +2098,28 @@ fn create_seatbelt_args_rejects_symlinked_writable_root() {
         exclude_slash_tmp: true,
     };
 
-    let error = create_seatbelt_command_args(CreateSeatbeltCommandArgsParams {
-        command: vec!["/usr/bin/true".to_string()],
-        file_system_sandbox_policy: &FileSystemSandboxPolicy::from_legacy_sandbox_policy_for_cwd(
-            &policy, &workspace,
-        ),
-        network_sandbox_policy: NetworkSandboxPolicy::from(&policy),
-        sandbox_policy_cwd: &workspace,
-        enforce_managed_network: false,
-        managed_network: None,
+    let check = |filesystem: &FileSystemSandboxPolicy| {
+        create_seatbelt_command_args(CreateSeatbeltCommandArgsParams {
+            command: vec!["/usr/bin/true".to_string()],
+            file_system_sandbox_policy: filesystem,
+            network_sandbox_policy: NetworkSandboxPolicy::from(&policy),
+            sandbox_policy_cwd: &workspace,
+            enforce_managed_network: false,
+            managed_network: None,
 
-        extra_allow_unix_sockets: &[],
-    })
-    .expect_err("symlinked workspace should be rejected");
+            extra_allow_unix_sockets: &[],
+        })
+        .expect_err("symlinked workspace should be rejected")
+    };
 
+    let mut filesystem =
+        FileSystemSandboxPolicy::from_legacy_sandbox_policy_for_cwd(&policy, &workspace);
+    let error = check(&filesystem);
+    filesystem.entries.push(FileSystemSandboxEntry::new(
+        AbsolutePathBuf::from_absolute_path(&target).unwrap().into(),
+        FileSystemAccessMode::Deny,
+    ));
+    assert_eq!(check(&filesystem), error);
     assert!(
         error.contains("symlinked writable roots are not supported"),
         "unexpected error: {error}"
@@ -2611,6 +2690,254 @@ fn seatbelt_protects_case_variants_of_metadata() {
         }
     }
     assert_eq!(results, expected);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn shared_tmpdir_metadata_cannot_restrict_the_workspace() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    const WORKSPACE: &str = "CODEX_TEST_SHARED_TMPDIR_METADATA_WORKSPACE";
+    let Some(workspace) = std::env::var_os(WORKSPACE).map(PathBuf::from) else {
+        let private = TempDir::new_in("/private/tmp")?;
+        let workspace = private.path().join("workspace");
+        let scratch = private.path().join("container/scratch");
+        fs::create_dir(&workspace)?;
+        fs::create_dir_all(&scratch)?;
+        let child = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "seatbelt::tests::shared_tmpdir_metadata_cannot_restrict_the_workspace",
+                "--nocapture",
+            ])
+            .env(WORKSPACE, workspace)
+            .env("TMPDIR", scratch)
+            .output()?;
+        assert!(
+            child.status.success() && private.path().join("workspace/sibling").is_file(),
+            "{child:?}"
+        );
+        return Ok(());
+    };
+    let scratch = workspace.with_file_name("container").join("scratch");
+    assert_eq!(std::env::temp_dir(), scratch);
+    let temp_grant = FileSystemSandboxEntry::new(
+        FileSystemPath::Special {
+            value: FileSystemSpecialPath::Tmpdir,
+        },
+        FileSystemAccessMode::Write,
+    );
+    let mut policy = restricted_write_policy(&[&workspace]);
+    policy.entries.push(temp_grant.clone());
+    let can_write = |policy: &FileSystemSandboxPolicy, path: PathBuf| -> anyhow::Result<bool> {
+        let args = create_seatbelt_command_args(CreateSeatbeltCommandArgsParams {
+            command: vec![
+                "/bin/bash".into(),
+                "-c".into(),
+                r#"echo started; if test -L "$1"; then /bin/rm "$1"; elif test -d "$1"; then /bin/mv "$1" "$1.moved"; else printf ok > "$1"; fi"#.into(),
+                "bash".into(),
+                path.display().to_string(),
+            ],
+            file_system_sandbox_policy: policy,
+            network_sandbox_policy: NetworkSandboxPolicy::Restricted,
+            sandbox_policy_cwd: &workspace,
+            enforce_managed_network: false,
+            managed_network: None,
+            extra_allow_unix_sockets: &[],
+        })
+        .expect("prepare Seatbelt policy");
+        let output = Command::new(MACOS_PATH_TO_SEATBELT_EXECUTABLE)
+            .args(args)
+            .current_dir(&workspace)
+            .output()?;
+        assert_eq!(output.stdout, b"started\n", "{output:?}");
+        if !output.status.success() {
+            if path.is_dir() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.starts_with("mv:") && stderr.contains("Operation not permitted"),
+                    "{stderr}"
+                );
+            } else {
+                assert_seatbelt_denied(&output.stderr, &path);
+            }
+        }
+        Ok(output.status.success())
+    };
+
+    let sibling_scratch = workspace.with_file_name("second-scratch");
+    fs::create_dir(&sibling_scratch)?;
+    let minimal = FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry::new(
+        FileSystemPath::Special {
+            value: FileSystemSpecialPath::Minimal,
+        },
+        FileSystemAccessMode::Read,
+    )]);
+    let defaults = [
+        AbsolutePathBuf::from_absolute_path(&scratch)?,
+        AbsolutePathBuf::from_absolute_path(&sibling_scratch)?,
+    ];
+    let sibling_writable = |policy: &FileSystemSandboxPolicy| -> anyhow::Result<bool> {
+        let (resolved, _) = policy.resolve_for_seatbelt(&workspace, &defaults)?;
+        Ok(resolved
+            .writable_roots
+            .iter()
+            .any(|root| root.is_path_writable(&sibling_scratch.join("sibling"))))
+    };
+    let mut default_deny = minimal.clone();
+    default_deny.entries.push(FileSystemSandboxEntry::new(
+        FileSystemPath::Special {
+            value: FileSystemSpecialPath::Root,
+        },
+        FileSystemAccessMode::Deny,
+    ));
+    assert!(can_write(&default_deny, scratch.join("allowed"))?);
+    default_deny.entries.push(FileSystemSandboxEntry::new(
+        defaults[0].clone().into(),
+        FileSystemAccessMode::Read,
+    ));
+    assert!(!can_write(&default_deny, scratch.join("blocked"))?);
+
+    let alias = Path::new("/private/TMP").join(scratch.strip_prefix("/private/tmp")?);
+    if alias.is_dir() {
+        let mut aliased = minimal.clone();
+        aliased.entries.push(FileSystemSandboxEntry::new(
+            AbsolutePathBuf::from_absolute_path(alias)?.into(),
+            FileSystemAccessMode::Write,
+        ));
+        let credentials = scratch.join(".aws");
+        fs::write(&credentials, "original")?;
+        assert!(!can_write(&aliased, credentials)?);
+        assert!(can_write(&aliased, scratch.join("other"))?);
+    }
+
+    let mut shared = minimal.clone();
+    shared.entries.push(temp_grant.clone());
+    fs::create_dir(scratch.join(".git"))?;
+    assert!(!can_write(&shared, scratch.join(".git/config"))?);
+    assert!(can_write(&shared, scratch.join("allowed"))?);
+    assert!(!can_write(&shared, workspace.with_file_name("container"))?);
+    let peer = workspace.with_file_name("peer");
+    fs::create_dir(&peer)?;
+    assert!(can_write(&shared, peer)?);
+    let settings = scratch.join("settings");
+    fs::write(&settings, "original")?;
+    symlink("settings", scratch.join(".codex"))?;
+    assert!(!can_write(&shared, settings)?);
+    assert!(can_write(&shared, scratch.join("sibling"))?);
+    fs::remove_file(scratch.join(".codex"))?;
+    fs::remove_dir(scratch.join(".git"))?;
+    let admin = scratch.join("~/admin");
+    fs::create_dir_all(&admin)?;
+    fs::write(
+        scratch.join(".git"),
+        format!("gitdir: {}\n", admin.display()),
+    )?;
+    assert!(!can_write(&shared, admin.join("config"))?);
+    assert!(can_write(&shared, scratch.join("sibling"))?);
+    fs::remove_file(scratch.join(".git"))?;
+    let mut overlapping = shared.clone();
+    overlapping.entries.push(FileSystemSandboxEntry::new(
+        AbsolutePathBuf::from_absolute_path(workspace.with_file_name("container"))?.into(),
+        FileSystemAccessMode::Write,
+    ));
+    fs::create_dir(scratch.join(".git"))?;
+    assert!(!can_write(&overlapping, scratch.join(".git/config"))?);
+    assert!(can_write(&overlapping, scratch.join("sibling"))?);
+    fs::remove_dir(scratch.join(".git"))?;
+    symlink("/private/tmp", scratch.join(".codex"))?;
+    let mut both = shared.clone();
+    both.entries.push(FileSystemSandboxEntry::new(
+        FileSystemPath::Special {
+            value: FileSystemSpecialPath::SlashTmp,
+        },
+        FileSystemAccessMode::Write,
+    ));
+    assert!(can_write(&both, workspace.with_file_name("allowed"))?);
+    fs::remove_file(scratch.join(".codex"))?;
+    symlink("/", scratch.join(".codex"))?;
+    assert!(sibling_writable(&minimal)?);
+    assert!(sibling_writable(&shared)?);
+    let scratch_grant =
+        FileSystemSandboxEntry::new(defaults[0].clone().into(), FileSystemAccessMode::Write);
+    let mut authored_scratch = minimal.clone();
+    authored_scratch.entries.push(scratch_grant.clone());
+    assert!(!sibling_writable(&authored_scratch)?);
+    assert!(can_write(&policy, workspace.join("sibling"))?);
+    assert!(!can_write(&policy, scratch.join("sibling"))?);
+    let mut explicit = policy.clone();
+    explicit.entries.push(scratch_grant);
+    assert!(!can_write(&explicit, workspace.join("sibling"))?);
+
+    fs::remove_file(scratch.join(".codex"))?;
+    let nested = scratch.join("project");
+    fs::create_dir(&nested)?;
+    let nested_metadata = nested.join(".codex");
+    for path in [&nested, &nested_metadata] {
+        authored_scratch.entries.push(FileSystemSandboxEntry::new(
+            AbsolutePathBuf::from_absolute_path(path)?.into(),
+            FileSystemAccessMode::Write,
+        ));
+        let (resolved, _) = authored_scratch.resolve_for_seatbelt(&workspace, &defaults[..1])?;
+        let writable = |candidate: &Path| {
+            resolved
+                .writable_roots
+                .iter()
+                .any(|root| root.is_path_writable(candidate))
+        };
+        assert!(writable(&nested.join("sibling")));
+        assert_eq!(writable(&nested_metadata), path == &nested_metadata);
+    }
+    let redirect = nested.join("redirect");
+    symlink("../other", &redirect)?;
+    symlink(&redirect, scratch.join(".codex"))?;
+    let mut overlapping = restricted_write_policy(&[&workspace, &nested]);
+    overlapping.entries.push(temp_grant);
+    assert!(can_write(&overlapping, redirect.clone())?);
+    assert!(!redirect.is_symlink());
+    fs::remove_file(scratch.join(".codex"))?;
+    let git = nested.join(".git");
+    fs::create_dir(&git)?;
+    symlink(&git, scratch.join(".codex"))?;
+    assert!(!can_write(&overlapping, git.join("config"))?);
+    assert!(can_write(&overlapping, nested.join("sibling"))?);
+    fs::remove_file(scratch.join(".codex"))?;
+    for exists in [false, true] {
+        let build = nested.join(if exists { "present" } else { "missing" });
+        fs::create_dir(&build)?;
+        let future = build.join("future");
+        if exists {
+            fs::create_dir(&future)?;
+        }
+        symlink(future, scratch.join(".codex"))?;
+        assert!(can_write(&overlapping, build.clone())?);
+        assert!(build.with_extension("moved").is_dir());
+        fs::remove_file(scratch.join(".codex"))?;
+    }
+    symlink(scratch.join("missing/target"), workspace.join(".codex"))?;
+    symlink("local/target", scratch.join(".codex"))?;
+    assert!(can_write(&policy, scratch.join("sibling"))?);
+    assert!(!can_write(&policy, scratch.join("missing"))?);
+    assert!(!can_write(&policy, scratch.join("local"))?);
+
+    fs::remove_file(scratch.join(".codex"))?;
+    symlink("hop0", scratch.join(".codex"))?;
+    for i in 0..41 {
+        symlink(format!("hop{}", i + 1), scratch.join(format!("hop{i}")))?;
+    }
+    assert!(sibling_writable(&minimal)?);
+    assert!(can_write(&policy, workspace.join("sibling"))?);
+    assert!(!can_write(&policy, scratch.join("sibling"))?);
+    let host = policy.resolve_for_enforcement(
+        &workspace,
+        codex_protocol::permissions::FileSystemPolicyProjection::PreSandboxExecutable,
+    )?;
+    assert!(
+        host.writable_roots
+            .iter()
+            .any(|root| root.is_path_writable(&scratch.join("probe")))
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

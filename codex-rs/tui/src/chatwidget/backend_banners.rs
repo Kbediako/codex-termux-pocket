@@ -59,7 +59,7 @@ pub(super) struct BackendBannerState {
 }
 
 impl ChatWidget {
-    pub(super) fn restrict_model_picker_to_luna_reserve(&self) -> bool {
+    pub(crate) fn restrict_model_picker_to_luna_reserve(&self) -> bool {
         // A fresh account read can allow manual recovery even without a valid saved return model.
         self.current_model() == LUNA_RESERVE_MODEL
             && !self.backend_banner_state.ordinary_usage_recovered
@@ -68,9 +68,10 @@ impl ChatWidget {
     pub(crate) fn invalidate_ordinary_usage_recovery(&mut self) {
         // Keep the current banner, but never reuse permission from before a new hard stop.
         self.backend_banner_state.ordinary_usage_recovered = false;
+        self.sync_model_commands();
     }
 
-    pub(super) fn waiting_for_luna_reserve(&self) -> bool {
+    pub(crate) fn waiting_for_luna_reserve(&self) -> bool {
         self.current_model() != LUNA_RESERVE_MODEL
             && self
                 .backend_banner_state
@@ -327,6 +328,7 @@ impl ChatWidget {
                 && response.rate_limit_upsell.is_none()
                 && response.rate_limits.spend_control_reached != Some(true)
                 && response.rate_limits.rate_limit_reached_type.is_none();
+        self.sync_model_commands();
         if self.backend_banner_state.ordinary_usage_recovered {
             self.luna_reserve_notice_account_id = None;
         }
@@ -449,6 +451,7 @@ impl ChatWidget {
         }
         self.bottom_pane
             .dismiss_view_by_id(LUNA_RESERVE_RECOVERY_VIEW_ID);
+        self.retire_year_recap();
         self.clear_security_setup_banner();
         match (is_reserve, content) {
             (true, Some(content)) => {
@@ -519,6 +522,7 @@ impl ChatWidget {
     }
 
     pub(crate) fn clear_backend_banner(&mut self) {
+        self.retire_year_recap();
         self.clear_security_setup_banner();
         self.backend_banner_state = BackendBannerState::default();
         self.backend_banner_notice_model = None;
