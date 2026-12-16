@@ -1,43 +1,9 @@
 {
   "format_version": 1,
-  "request_id": "issue213-prepare-179a5-just151",
-  "operation": "prepare-source",
-  "base_main": "2988a5c1bb6398a60951dac26a2deaff8a539c7f",
-  "prepared_commit": "757dc5029f8f451d4859214bacc1414798d45aab",
-  "expected_input_tree": "93ecbe9c00dc1a2b3445e562be5e9a64dac235a8",
-  "edits": [],
-  "package_updates": [
-    {
-      "name": "tokio",
-      "version": "1.54.1"
-    },
-    {
-      "name": "rustix@1.1.4",
-      "version": "1.1.6"
-    },
-    {
-      "name": "zstd@0.13.3",
-      "version": "0.13.5"
-    },
-    {
-      "name": "quinn",
-      "version": "0.11.12"
-    },
-    {
-      "name": "serde_with",
-      "version": "3.22.0"
-    },
-    {
-      "name": "tracing-subscriber",
-      "version": "0.3.23"
-    },
-    {
-      "name": "h2",
-      "version": "0.4.21"
-    },
-    {
-      "name": "rcgen",
-      "version": "0.14.12"
-    }
-  ]
+  "request_id": "issue213-record-179a5",
+  "operation": "record-upstream",
+  "upstream_tag": "rust-v0.179.0-alpha.5",
+  "upstream_tag_object": "6d20d80e598f71c00a89dd17025f644ee894fad0",
+  "upstream_commit": "31262d7d44b4d1748d7a7cf084da7783c5514606",
+  "prepared_commit": "cd8226014bae38b6a450f04f1b1d13198239728c"
 }
