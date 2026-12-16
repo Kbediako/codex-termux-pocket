@@ -596,3 +596,4 @@ subject	feat(termux): sync official Codex 0.178.0-alpha.1	security-critical	Inte
 subject	release: publish validated Termux 0.178.0-alpha.1	tooling	Request only the permanent publisher after all five exact-source checks and independent artifact verification. Verify the public release before manifest promotion.
 subject	fix(ci): use the current prompt image loader in regression tests	tooling	Keep malformed-image regression coverage after the upstream loader change. Exercise the supported entry point without changing runtime code or release safeguards.
 subject	termux: promote termux-v0.178.0-alpha.1-0b0b523e34	tooling	Promote only after independent public byte, checksum and provenance verification by the permanent publisher.
+subject	ci(termux): stage official Codex 0.179.0-alpha.5 source objects	tooling	Stage the verified OpenAI tag's non-workflow objects for independent review in #213. No release, updater or runtime changes.
