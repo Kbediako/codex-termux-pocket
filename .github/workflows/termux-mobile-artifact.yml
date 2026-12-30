@@ -54,6 +54,8 @@ jobs:
     env:
       TARGET: aarch64-unknown-linux-musl
       ZIG_VERSION: "0.14.0"
+      # Packaging strips debug sections from every shipped binary.
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       AWS_LC_SYS_NO_JITTER_ENTROPY: "1"
@@ -74,6 +76,29 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+
+      # Resolve and compile with the same Cargo home to avoid a second dependency tree.
+      - name: Use hermetic Cargo home (musl)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_home="${GITHUB_WORKSPACE}/.cargo-home"
+          mkdir -p "${cargo_home}/bin"
+          echo "CARGO_HOME=${cargo_home}" >> "$GITHUB_ENV"
+          echo "${cargo_home}/bin" >> "$GITHUB_PATH"
+          : > "${cargo_home}/config.toml"
+
+      - name: Restore cargo home cache
+        id: cache_cargo_home_restore
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5
+        with:
+          path: |
+            ${{ github.workspace }}/.cargo-home/registry/index/
+            ${{ github.workspace }}/.cargo-home/registry/cache/
+            ${{ github.workspace }}/.cargo-home/git/db/
+          key: termux-cargo-home-${{ runner.os }}-${{ runner.arch }}-${{ env.TARGET }}-${{ hashFiles('codex-rs/Cargo.lock', 'codex-rs/rust-toolchain.toml') }}
+          restore-keys: |
+            termux-cargo-home-${{ runner.os }}-${{ runner.arch }}-${{ env.TARGET }}-
 
       - name: Validate Cargo.lock before build setup
         shell: bash
@@ -134,6 +159,7 @@ jobs:
             "release_cache_version=${TERMUX_RELEASE_CACHE_VERSION}"
             "target=${TARGET}"
             "zig_version=${ZIG_VERSION}"
+            "cargo_profile_release_debug=${CARGO_PROFILE_RELEASE_DEBUG}"
             "cargo_profile_release_lto=${CARGO_PROFILE_RELEASE_LTO}"
             "cargo_profile_release_codegen_units=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS}"
             "aws_lc_sys_no_jitter_entropy=${AWS_LC_SYS_NO_JITTER_ENTROPY}"
@@ -146,28 +172,6 @@ jobs:
             } | sha256sum | cut -d' ' -f1
           )"
           echo "dependency_tooling_hash=${cache_hash}" >> "$GITHUB_OUTPUT"
-
-      - name: Use hermetic Cargo home (musl)
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo_home="${GITHUB_WORKSPACE}/.cargo-home"
-          mkdir -p "${cargo_home}/bin"
-          echo "CARGO_HOME=${cargo_home}" >> "$GITHUB_ENV"
-          echo "${cargo_home}/bin" >> "$GITHUB_PATH"
-          : > "${cargo_home}/config.toml"
-
-      - name: Restore cargo home cache
-        id: cache_cargo_home_restore
-        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5
-        with:
-          path: |
-            ${{ github.workspace }}/.cargo-home/registry/index/
-            ${{ github.workspace }}/.cargo-home/registry/cache/
-            ${{ github.workspace }}/.cargo-home/git/db/
-          key: termux-cargo-home-${{ runner.os }}-${{ runner.arch }}-${{ env.TARGET }}-${{ hashFiles('codex-rs/Cargo.lock', 'codex-rs/rust-toolchain.toml') }}
-          restore-keys: |
-            termux-cargo-home-${{ runner.os }}-${{ runner.arch }}-${{ env.TARGET }}-
 
       - name: Install Zig
         shell: bash
@@ -309,11 +313,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Keep memory samples in the Actions log even if the hosted runner stops.
+          df -h .
+          free -h
+          vmstat -w 120 &
+          stats_pid=$!
+          trap 'kill "$stats_pid"' EXIT
           # Bound peak memory when compiling the TUI, server and CLI together.
           cargo build --locked --jobs 2 --target "${TARGET}" --release --timings \
             --bin codex \
             --bin codex-code-mode-host \
             --bin codex-responses-api-proxy
+          df -h .
 
       - name: Upload Cargo timings
         if: always()
