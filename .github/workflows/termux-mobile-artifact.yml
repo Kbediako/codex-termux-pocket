@@ -36,7 +36,7 @@ jobs:
   build-termux-artifact:
     if: ${{ github.repository != 'openai/codex' }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       contents: read
       id-token: write
@@ -137,7 +137,7 @@ jobs:
             "cargo_profile_release_lto=${CARGO_PROFILE_RELEASE_LTO}"
             "cargo_profile_release_codegen_units=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS}"
             "aws_lc_sys_no_jitter_entropy=${AWS_LC_SYS_NO_JITTER_ENTROPY}"
-            "build_command=cargo build --locked --target ${TARGET} --release --bin codex --bin codex-code-mode-host --bin codex-responses-api-proxy"
+            "build_command=cargo build --locked --jobs 2 --target ${TARGET} --release --bin codex --bin codex-code-mode-host --bin codex-responses-api-proxy"
           )
           cache_hash="$(
             {
@@ -309,7 +309,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --target "${TARGET}" --release --timings \
+          # Bound peak memory when compiling the TUI, server and CLI together.
+          cargo build --locked --jobs 2 --target "${TARGET}" --release --timings \
             --bin codex \
             --bin codex-code-mode-host \
             --bin codex-responses-api-proxy
