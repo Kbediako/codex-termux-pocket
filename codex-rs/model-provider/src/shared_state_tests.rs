@@ -104,11 +104,12 @@ async fn gateway_credentials_accompany_primary_auth_in_models_and_responses() {
         );
         let provider = create_model_provider(info.clone(), Some(primary));
         assert!(Arc::ptr_eq(
-            &provider
+            provider
                 .gateway_auth_manager()
                 .unwrap()
                 .unwrap()
-                .oauth_session()
+                .oauth_sessions()
+                .next()
                 .unwrap(),
             &manager,
         ));
@@ -148,14 +149,18 @@ async fn gateway_credentials_accompany_primary_auth_in_models_and_responses() {
             HeaderName::from_static(name),
             HeaderValue::from_static(value),
         );
-        // Legacy consumers and asynchronous handshakes preserve the same gateway credential.
         assert_eq!(auth.to_auth_headers().unwrap(), expected);
+        let headers = auth.apply_auth_headers(HeaderMap::new()).await.unwrap();
+        assert_eq!(headers, expected);
+        assert!(headers[name].is_sensitive());
         assert_eq!(
-            auth.apply_auth_headers(HeaderMap::new()).await.unwrap(),
+            scoped
+                .auth
+                .apply_auth_headers(HeaderMap::new())
+                .await
+                .unwrap(),
             expected
         );
-        assert_eq!(scoped.auth.to_auth_headers().unwrap(), expected);
-        assert!(auth.to_auth_headers().unwrap()[name].is_sensitive());
         let transport = ReqwestTransport::from_http_client(
             create_client_for_route(
                 &factory,
@@ -362,7 +367,11 @@ async fn gateway_refresh_preserves_primary_auth_and_hides_issuer_errors() {
         let result = provider.api_auth().await;
         if succeeds {
             assert_eq!(
-                result.unwrap().to_auth_headers().unwrap(),
+                result
+                    .unwrap()
+                    .apply_auth_headers(HeaderMap::new())
+                    .await
+                    .unwrap(),
                 HeaderMap::from_iter([
                     (
                         http::header::AUTHORIZATION,
@@ -559,7 +568,8 @@ async fn models_observe_gateway_rotation(instance: ProviderInstance) {
             .api_auth()
             .await
             .unwrap()
-            .to_auth_headers()
+            .apply_auth_headers(HeaderMap::new())
+            .await
             .unwrap(),
         HeaderMap::from_iter([
             (
@@ -595,7 +605,8 @@ async fn models_observe_gateway_rotation(instance: ProviderInstance) {
             .api_auth()
             .await
             .unwrap()
-            .to_auth_headers()
+            .apply_auth_headers(HeaderMap::new())
+            .await
             .unwrap(),
         HeaderMap::from_iter([
             (
@@ -824,7 +835,7 @@ async fn gateway_login_states_stop_request_retries() {
     );
     let cancel = tokio::sync::Notify::new();
     let (url_tx, url_rx) = tokio::sync::oneshot::channel();
-    let oauth = gateway.oauth_session().unwrap();
+    let oauth = gateway.oauth_sessions().next().unwrap();
     let login = oauth.login_with_browser(cancel.notified(), |_| {
         let _ = url_tx.send(());
     });

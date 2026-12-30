@@ -80,7 +80,7 @@ fn handle_cloud_switch_event(
     }
     match event {
         tui::TuiEvent::Key(key) => {
-            let mut key = app.resolve_key_layout(tui, key);
+            let (mut key, base_command_copy) = app.resolve_key_layout(tui, key);
             if key.kind == KeyEventKind::Press
                 && crate::key_hint::ctrl(KeyCode::Char('c')).is_press(key)
             {
@@ -106,12 +106,18 @@ fn handle_cloud_switch_event(
             } else {
                 None
             };
-            for key in escape.into_iter().chain([key]) {
+            for (key, base_command_copy) in escape
+                .into_iter()
+                .map(|escape| (escape, crate::text_selection::BaseCommandCopy::Allowed))
+                .chain([(key, base_command_copy)])
+            {
                 if app.chat_widget.cloud_submission_pending()
                     && app.chat_widget.handle_startup_submission_key(key)
                 {
                     app.cancel_pending_key_chord();
-                } else if let Some(key) = app.route_key_chord_event(tui, key) {
+                } else if let Some(key) =
+                    app.route_key_chord_event_with_copy(tui, key, base_command_copy)
+                {
                     if cloud_handoff {
                         let event = tui::TuiEvent::Key(key);
                         if app.guard_pending_paste_submission(tui, &event) {
@@ -161,6 +167,9 @@ fn handle_cloud_switch_event(
 fn show_cloud_switch_hint(app: &mut App, progress: CloudSwitchProgress) {
     let (label, action) = match progress {
         CloudSwitchProgress::Connecting(..) if app.chat_widget.cloud_submission_pending() => return,
+        CloudSwitchProgress::Connecting(..) if app.chat_widget.fork_in_progress => {
+            ("Forking conversation…", "")
+        }
         CloudSwitchProgress::Connecting(..) => ("Connecting to Cloud…", ""),
         CloudSwitchProgress::Failed => ("Cloud conversation did not open", "draft kept"),
     };
@@ -243,6 +252,21 @@ async fn drain_cloud_switch_events(
     }
     clear_cloud_switch_hint(app);
     ControlFlow::Continue(())
+}
+
+pub(super) async fn wait_for_fork<T, E>(
+    app: &mut App,
+    tui: &mut tui::Tui,
+    request: impl Future<Output = Result<T, E>>,
+) -> Option<Result<T, E>> {
+    if app.chat_widget.thread_params_mode != crate::ThreadParamsMode::Cloud {
+        return Some(request.await);
+    }
+    let events = tui.event_stream();
+    let handoff = ClipboardHandoff::SettleBeforeNextView;
+    wait_for_cloud_switch(app, tui, request, events, handoff)
+        .await
+        .transpose()
 }
 
 /// Keep the draft editable while Cloud prepares its destination. Other app actions wait

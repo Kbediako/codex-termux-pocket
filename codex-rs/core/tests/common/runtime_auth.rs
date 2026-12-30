@@ -132,6 +132,7 @@ async fn with_proxy(
         "api.openai.org".into(),
         "auth.openai.com".into(),
         "chatgpt.com".into(),
+        "o33249.ingest.us.sentry.io".into(),
         "us.chatgpt.com".into(),
         "chatgpt-staging.com".into(),
         "us.chatgpt-staging.com".into(),
@@ -172,6 +173,7 @@ async fn with_proxy(
                                 | "CONNECT api.openai.org:443 HTTP/1.1"
                                 | "CONNECT auth.openai.com:443 HTTP/1.1"
                                 | "CONNECT chatgpt.com:443 HTTP/1.1"
+                                | "CONNECT o33249.ingest.us.sentry.io:443 HTTP/1.1"
                                 | "CONNECT us.chatgpt.com:443 HTTP/1.1"
                                 | "CONNECT chatgpt-staging.com:443 HTTP/1.1"
                                 | "CONNECT us.chatgpt-staging.com:443 HTTP/1.1"
@@ -207,6 +209,9 @@ async fn with_proxy(
                         releases.accept().await?;
                     }
                     let realtime_path = request_headers.lines().next().is_some_and(|line| {
+                        if line.starts_with("GET /backend-api/codex-voice/live/") {
+                            return true;
+                        }
                         line.starts_with("GET /v1/realtime") || line.starts_with("GET /v1/live")
                     });
                     if let Some(realtime_target) = realtime_target.filter(|_| realtime_host)

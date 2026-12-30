@@ -1,7 +1,11 @@
 use std::path::Path;
 
 use anyhow::Result;
+use app_test_support::TestAppServer;
 use app_test_support::app_server_json_shutdown_event;
+use codex_app_server_protocol::ClientRequest;
+use codex_app_server_protocol::ConfigReadParams;
+use codex_app_server_protocol::ConfigReadResponse;
 use predicates::str::contains;
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -191,6 +195,102 @@ fn app_server_emits_json_info_events() -> Result<()> {
 }
 
 #[test]
+fn managed_daemon_rejects_the_server_login_method() -> Result<()> {
+    let home = TempDir::new()?;
+    codex_command(home.path())?
+        .args([
+            "app-server",
+            "--forced-login-method",
+            "api",
+            "daemon",
+            "version",
+        ])
+        .assert()
+        .failure()
+        .stderr(contains("server startup flags require a direct"));
+    Ok(())
+}
+
+#[test]
+fn app_server_loads_the_catalog_relative_to_the_launch_directory() -> Result<()> {
+    let home = TempDir::new()?;
+    let launch_dir = TempDir::new()?;
+    std::fs::write(
+        launch_dir.path().join("empty catalog.json"),
+        r#"{"models":[]}"#,
+    )?;
+    codex_command(home.path())?
+        .current_dir(launch_dir.path())
+        .args([
+            "app-server",
+            "--model-catalog-file",
+            "empty catalog.json",
+            "--print-startup-config",
+        ])
+        .assert()
+        .failure()
+        .stdout(contains("must contain at least one model"));
+    Ok(())
+}
+
+#[test]
+fn app_server_selects_a_configured_model_provider() -> Result<()> {
+    let home = TempDir::new()?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        r#"
+model_provider = "missing"
+[model_providers."123"]
+name = "Example"
+base_url = "https://example.invalid/v1"
+"#,
+    )?;
+    codex_command(home.path())?
+        .args([
+            "app-server",
+            "--model-provider",
+            "123",
+            "--print-startup-config",
+        ])
+        .assert()
+        .success();
+    Ok(())
+}
+
+#[tokio::test]
+async fn app_server_uses_the_selected_credential_store_in_startup_config() -> Result<()> {
+    let codex = codex_utils_cargo_bin::cargo_bin("codex")?;
+    let mut server = TestAppServer::builder()
+        .with_program(&codex)
+        .with_plugin_startup_tasks()
+        .without_auto_env()
+        .with_args(&[
+            "app-server",
+            "--auth-credentials-store",
+            "ephemeral",
+            "-c",
+            "cli_auth_credentials_store=invalid",
+        ])
+        .build_initialized()
+        .await?;
+    let response: ConfigReadResponse = server
+        .request(|request_id| ClientRequest::ConfigRead {
+            request_id,
+            params: ConfigReadParams {
+                include_layers: false,
+                exclude_origins: None,
+                cwd: None,
+            },
+        })
+        .await?;
+    assert_eq!(
+        response.config.additional.get("cli_auth_credentials_store"),
+        Some(&json!("ephemeral")),
+    );
+    Ok(())
+}
+
+#[test]
 fn app_server_log_dir_is_relative_to_the_launch_directory() -> Result<()> {
     let home = TempDir::new()?;
     let launch_dir = TempDir::new()?;
@@ -281,10 +381,15 @@ base_url = "http://127.0.0.1:1/v1"
 #[test]
 fn tui_groups_model_and_file_guidance_into_one_warning() -> Result<()> {
     let home = TempDir::new()?;
+    std::fs::write(
+        home.path().join("models.json"),
+        serde_json::to_vec(&codex_models_manager::bundled_models_response()?)?,
+    )?;
     let output = codex_command(home.path())?
         .env("TERM", "xterm-256color")
         .env_remove("CODEX_EXEC_SERVER_URL")
         .args(["--config", "model=private-model", "-c", "log_dir=logs"])
+        .args(["-c", "model_catalog_json=models.json"])
         .current_dir(home.path())
         .output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -301,20 +406,23 @@ fn tui_groups_model_and_file_guidance_into_one_warning() -> Result<()> {
     let without_restart =
         hints.strip_suffix(" If logs stay in the old folder, restart the Codex background server.");
     assert_eq!(without_restart.is_some(), !elevated);
-    insta::assert_snapshot!(without_restart.unwrap_or(&hints), @"Warning: -c/--config is deprecated for model, log_dir. Use --model <MODEL> for new conversations. Save defaults in config.toml. Use an absolute path for log_dir. Relative paths start in the folder containing config.toml.");
+    insta::assert_snapshot!(without_restart.unwrap_or(&hints), @"Warning: -c/--config is deprecated for model, log_dir, model_catalog_json. Use --model <MODEL> for new conversations. Save defaults in config.toml. Use an absolute path for log_dir and model_catalog_json. Relative paths start in the folder containing config.toml.");
     Ok(())
 }
 
 #[test]
-fn exec_explains_how_to_keep_the_same_log_dir() -> Result<()> {
+fn exec_explains_how_to_keep_the_same_paths() -> Result<()> {
     let home = TempDir::new()?;
     codex_command(home.path())?
         .args(["exec", "--config", "log_dir=logs"])
+        .args(["-c", "model_catalog_json=models.json"])
         .write_stdin("")
         .current_dir(home.path())
         .assert()
-        .stderr(contains("Use an absolute path to keep the same location."))
-        .stderr(contains("directory containing config.toml"));
+        .stderr(contains("Use an absolute path to keep the same location.").count(2))
+        .stderr(contains("directory containing config.toml").count(2))
+        .stderr(contains("takes precedence over --profile NAME.").count(1))
+        .stderr(contains("To override that catalog, keep using -c for now.").count(1));
     Ok(())
 }
 

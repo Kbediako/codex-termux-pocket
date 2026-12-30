@@ -26,6 +26,9 @@ async fn root_metadata_symlinks_cannot_reopen_approved_denials() {
         return;
     };
     let fixture = tempfile::tempdir_in("/tmp").unwrap();
+    let shm = fixture.path().join("shm");
+    fs::create_dir_all(shm.join("group/repo/.git")).unwrap();
+    fs::write(shm.join("group/repo/.git/config"), "original").unwrap();
     let work = fixture.path().join("work");
     let private = fixture.path().join("private");
     fs::create_dir_all(work.join("public")).unwrap();
@@ -66,7 +69,7 @@ async fn root_metadata_symlinks_cannot_reopen_approved_denials() {
         user_home_dir: None,
         temporary_directories: Some(&[]),
     };
-    let approved = |denied| {
+    let approved = |denied: &str| {
         let mut policy = FileSystemSandboxPolicy::read_only();
         policy
             .entries
@@ -80,15 +83,18 @@ async fn root_metadata_symlinks_cannot_reopen_approved_denials() {
             .push(path_entry("/usr", FileSystemAccessMode::Read));
         policy
     };
-    let run = |policy: &FileSystemSandboxPolicy,
-               private_mount: &str,
-               codex_target: &str,
-               script: &str| {
+    let run_with_mounts = |policy: &FileSystemSandboxPolicy,
+                           private_mount: &str,
+                           codex_target: &str,
+                           script: &str,
+                           mounts: &[&str]| {
         let profile =
             PermissionProfile::from_runtime_permissions(policy, NetworkSandboxPolicy::Enabled);
         let mut command = Command::new(&bwrap);
-        command
-            .args("--unshare-user --uid 0 --gid 0 --die-with-parent --tmpfs /".split_whitespace());
+        // A nested user namespace may not map parent UID 0 without CAP_SETFCAP.
+        // Keep the caller distinct from unmapped owners (usually 65534).
+        command.args(["--unshare-user", "--uid", "1000", "--gid", "1000"]);
+        command.args(["--die-with-parent", "--tmpfs", "/"]);
         command.args(
             "--ro-bind /usr /usr --ro-bind /etc /etc --proc /proc --dev /dev".split_whitespace(),
         );
@@ -108,6 +114,8 @@ async fn root_metadata_symlinks_cannot_reopen_approved_denials() {
             }
         }
         command.arg("--bind").arg(&work).arg("/tmp");
+        command.arg("--bind").arg(&shm).arg("/dev/shm");
+        command.args(mounts);
         command.arg("--bind").arg(&private).arg(private_mount);
         if private_mount != "/private" {
             command.args(["--symlink", private_mount, "/private"]);
@@ -123,6 +131,12 @@ async fn root_metadata_symlinks_cannot_reopen_approved_denials() {
         command.output().unwrap()
     };
 
+    let run = |policy: &FileSystemSandboxPolicy,
+               private_mount: &str,
+               codex_target: &str,
+               script: &str| {
+        run_with_mounts(policy, private_mount, codex_target, script, &[])
+    };
     let private_denied = approved("/private");
     let script = r#"
         set -eu
@@ -172,6 +186,34 @@ async fn root_metadata_symlinks_cannot_reopen_approved_denials() {
     ), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
 
+    // A writable / restores host shared memory under the synthetic /dev.
+    // Moving an ancestor there would lose the nested root on the next launch.
+    let mut nested = private_denied.clone();
+    nested.entries.push(path_entry(
+        "/dev/shm/group/repo",
+        FileSystemAccessMode::Write,
+    ));
+    for script in [
+        r#"set -eu
+           cd /dev/shm
+           mkdir group/sibling
+           mv group/sibling group/allowed
+           mv group moved 2>/dev/null || :"#,
+        r#"set -eu
+           cd /dev/shm
+           if test -d moved; then cd moved; else cd group; fi
+           printf good > allowed/marker
+           if (printf bad > repo/.git/config) 2>/dev/null; then exit 25; fi"#,
+    ] {
+        let output = run(&nested, "/private", "/private/reopened", script);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+    }
+    assert_eq!(fs::read(shm.join("group/allowed/marker")).unwrap(), b"good");
+    assert_eq!(
+        fs::read(shm.join("group/repo/.git/config")).unwrap(),
+        b"original"
+    );
+
     let mut reopened = private_denied;
     reopened
         .entries
@@ -195,6 +237,41 @@ async fn root_metadata_symlinks_cannot_reopen_approved_denials() {
         "cannot enforce sandbox deny-read path /.codex/secret because it crosses writable symlink /.codex"
     ), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
+
+    // The host /etc denies writes by mode. A read-only bind of the host's
+    // shared memory denies them by mount flags. Neither proves a second
+    // mount has the same permissions or maps the directory owner the same way.
+    let name = fixture.path().file_name().unwrap().to_str().unwrap();
+    for (source, parent) in [("/etc", "/etc"), ("/dev/shm", "/locked")] {
+        if !rustix::fs::stat(source)
+            .is_ok_and(|stat| stat.st_uid != rustix::process::geteuid().as_raw())
+        {
+            continue;
+        }
+        let mut policy = approved(&format!("{parent}/{name}"));
+        let mut mounts = Vec::new();
+        if parent != source {
+            // Exercise a pinned read-only carveout as well as approved writes to /etc.
+            policy
+                .entries
+                .push(path_entry(parent, FileSystemAccessMode::Read));
+            mounts.extend(["--ro-bind", source, parent]);
+        }
+        let run = |mounts: &[&str]| {
+            run_with_mounts(&policy, "/private", "/tmp/public", "echo started", mounts)
+        };
+        let output = run(&mounts);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(output.stdout, b"started\n");
+        mounts.extend(["--bind", source, "/alias"]);
+        let output = run(&mounts);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("error building bubblewrap command"),
+            "{output:?}"
+        );
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
 }
 
 #[test_case::test_case("workspace", "shared", false; "sibling_roots")]

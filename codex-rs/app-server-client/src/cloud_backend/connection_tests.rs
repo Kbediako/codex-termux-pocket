@@ -92,6 +92,25 @@ hooks = true
 }
 
 #[tokio::test]
+async fn cli_cloud_ignores_local_workload_grant_routes_and_revocations() -> Result<()> {
+    let route = codex_config::test_support::WORKLOAD_GRANT;
+    let malformed = route.split("partner_issuer").next().unwrap();
+    let clear = "workload_grants = []";
+    for (device, initial, selected) in [
+        (clear, "", ""),
+        (route, "", clear),
+        ("", clear, route),
+        (malformed, "", ""),
+        ("", malformed, ""),
+        ("", "", malformed),
+    ] {
+        let client = connect_with_requirements(device, initial, selected).await?;
+        client.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn cli_cloud_rejects_a_change_to_client_transport() {
     let result = connect_with_requirements(
         "",
@@ -109,6 +128,8 @@ async fn cli_cloud_rejects_a_change_to_client_transport() {
 async fn cli_cloud_rejects_device_policy_even_when_the_workspace_also_sets_it() {
     for policy in [
         "[features]\nhooks = true",
+        "workload_grants = []\n[features]\nhooks = true",
+        "workload_grants = 42\n[features]\nhooks = true",
         r#"additional_developer_instructions = "Use the approved toolchain.""#,
     ] {
         let result = connect_with_requirements(policy, policy, policy).await;
@@ -277,6 +298,85 @@ async fn rejected_metadata_requests_preserve_the_loaded_cloud_thread() -> Result
         "Old"
     );
     assert!(notifications.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn queued_archive_rechecks_the_saved_login_before_sending() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?;
+    runtime.block_on(archive_with_blocked_login(/*shutdown*/ false))?;
+    runtime.block_on(archive_with_blocked_login(/*shutdown*/ true))
+}
+
+async fn archive_with_blocked_login(shutdown: bool) -> Result<()> {
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir()?;
+    let catalog = preview::tests::saved_preview_catalog(home.path(), &server.uri()).await?;
+    let policy = codex_http_client::OutboundProxyPolicy::ReqwestDefault;
+    let http = codex_http_client::HttpClientFactory::new(policy);
+    let auth = cloud::Credentials::new(&catalog.login.token, &catalog.login.account)?;
+    let client = cloud::Client::new(&http, &server.uri(), auth)?;
+    let account = serde_json::from_value(serde_json::json!({"requiresOpenaiAuth": true}))?;
+    let worker = start_worker(client, catalog, account, /*title_client*/ None, vec![]);
+    let AppServerRequestHandle::Cloud(handle) = worker.request_handle() else {
+        unreachable!()
+    };
+    assert!(handle.preview_login_is_current().await);
+    // Hold this runtime's only blocking thread so the saved login read cannot finish.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let reader = tokio::task::spawn_blocking(move || {
+        let _ = started.send(());
+        let _ = held.recv();
+    });
+    ready.await?;
+    let mut archive = Box::pin(handle.request(protocol::ClientRequest::ThreadArchive {
+        request_id: protocol::RequestId::Integer(1),
+        params: protocol::ThreadArchiveParams {
+            thread_id: "t".into(),
+        },
+    }));
+    // On this single-threaded runtime the worker cannot dequeue until we yield.
+    assert!(futures::poll!(&mut archive).is_pending());
+    std::fs::remove_file(home.path().join("auth.json"))?;
+    // The mock rejects every RPC. A server rejection still proves the command reached it.
+    let interrupt = handle.request(protocol::ClientRequest::TurnInterrupt {
+        request_id: protocol::RequestId::Integer(2),
+        params: protocol::TurnInterruptParams {
+            thread_id: "other".into(),
+            turn_id: "turn".into(),
+        },
+    });
+    let timeout = std::time::Duration::from_secs(/*secs*/ 3);
+    assert!(tokio::time::timeout(timeout, interrupt).await??.is_err());
+    assert!(futures::poll!(&mut archive).is_pending());
+    if shutdown {
+        // Fill the deferred queue so shutdown cannot rely on another receive.
+        let restores = (0..32).map(|n| {
+            handle.request(protocol::ClientRequest::ThreadUnarchive {
+                request_id: protocol::RequestId::Integer(3 + n),
+                params: protocol::ThreadUnarchiveParams {
+                    thread_id: n.to_string(),
+                },
+            })
+        });
+        let mut restores = Box::pin(futures::future::try_join_all(restores));
+        assert!(futures::poll!(&mut restores).is_pending());
+        worker.shutdown().await?;
+        assert!(restores.await?.iter().all(Result::is_err));
+        assert!(archive.await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 33);
+        return Ok(());
+    }
+    drop(release);
+    reader.await?;
+    let error = archive.await.unwrap_err();
+    worker.shutdown().await?;
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert!(error.get_ref().unwrap().is::<CloudRecoverySignInChanged>());
     Ok(())
 }
 
@@ -1380,6 +1480,7 @@ async fn retained_native_reply_continues_across_selection_until_its_turn_finishe
             turn_id: "u".into(),
             item_id: "i".into(),
             delta: "d".into(),
+            delta_encoded: None,
         }
     );
     replies.admit_turn("other", &output)?;
@@ -1785,6 +1886,8 @@ async fn selecting_a_parked_cloud_thread_restores_command_admission() -> Result<
         std::fs::rename(&auth_path, &signed_out)?;
         let attempt = handle.select_loaded_thread("b".into()).await;
         assert!(attempt.is_err_and(sign_in_changed));
+        let fork = handle.fork_thread("b".into(), /*last_turn_id*/ None);
+        assert!(fork.await.is_err_and(sign_in_changed));
         let resume_attempt = handle.prepare_thread_resume(id.clone(), resume.clone());
         assert!(resume_attempt.await.is_err_and(sign_in_changed));
         assert!(matches!(submit("b").await,

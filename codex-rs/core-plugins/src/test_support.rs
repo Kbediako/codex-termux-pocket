@@ -1,3 +1,4 @@
+use crate::CompositePluginProvider;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
@@ -85,6 +86,7 @@ pub(crate) fn test_plugins_manager_with_options(
         test_auth_manager(auth_mode),
         RuntimeAuthSlot::default(),
         test_skill_root_loader(),
+        Arc::new(CompositePluginProvider::local_and_remote()),
     )
 }
 
@@ -99,6 +101,7 @@ pub(crate) fn test_plugins_manager_with_auth_manager(
         auth_manager,
         RuntimeAuthSlot::default(),
         test_skill_root_loader(),
+        Arc::new(CompositePluginProvider::local_and_remote()),
     )
 }
 
@@ -341,7 +344,7 @@ impl RecordingHttpClientSelector {
     pub(crate) fn new() -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
         let selected_urls = Arc::new(Mutex::new(Vec::new()));
         let delegate = RouteAwareClientPool::with_chatgpt_cloudflare_cookies(
-            test_http_client_factory(),
+            test_http_client_factory().with_sensitive_header_protection(),
             ClientRouteClass::Api,
         );
         (

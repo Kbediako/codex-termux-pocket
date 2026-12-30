@@ -271,6 +271,12 @@
             "null"
           ]
         },
+        "bypassNetworkSandboxPolicy": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "defaultOriginPolicy": {
           "anyOf": [
             {
@@ -1388,6 +1394,15 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "resource_attributes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
           ]
         },
         "span_attributes": {

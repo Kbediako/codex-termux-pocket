@@ -195,6 +195,7 @@ async fn fresh_and_resumed_trials_only_accept_a_visible_action() -> Result<()> {
         let mut target = model.clone();
         target.available_access_programs = programs.map(|cyber| ModelAccessPrograms {
             daybreak_availability: Default::default(),
+            has_unknown_cyber_programs: false,
             cyber,
         });
         app.chat_widget.daybreak_enabled = enabled;
@@ -500,7 +501,7 @@ async fn new_threads_follow_access_and_preserve_deliberate_choices() -> Result<(
     let mut models = launch_models();
     models[0].availability_nux = None;
     set_test_model_catalog(&mut app.chat_widget, models.clone());
-    server.set_available_models(models.clone());
+    server.catalogs = app.chat_widget.model_catalog().catalogs.clone();
     let saved_model = |model| serde_json::from_value(json!({"config":{"model":model},"layers":[]}));
     let mut config = app.config.clone();
     let (old, sol) = ("gpt-6.2-astra", "gpt-6.2-sol");
@@ -513,7 +514,7 @@ async fn new_threads_follow_access_and_preserve_deliberate_choices() -> Result<(
         app.chat_widget.account_plan = Some(plan);
         let defaults = saved_model(saved)?;
         let choices =
-            app.new_session_execution(&mut config, &server, &app.local_settings, Some(&defaults));
+            app.new_session_defaults(&mut config, &server, &app.local_settings, Some(&defaults));
         assert_eq!(choices.model.as_deref(), Some(model));
         assert_eq!(choices.effort, Some(json!(effort)));
     }
@@ -522,7 +523,7 @@ async fn new_threads_follow_access_and_preserve_deliberate_choices() -> Result<(
     assert_eq!(session.reasoning_effort, Some(High));
     let unchanged = |app: &App, defaults: &crate::config_update::EffectiveConfig| {
         let mut config = app.config.clone();
-        app.new_session_execution(&mut config, &server, &app.local_settings, Some(defaults));
+        app.new_session_defaults(&mut config, &server, &app.local_settings, Some(defaults));
         assert_eq!(config.model, defaults.config.model);
     };
     let mut next = models.clone();

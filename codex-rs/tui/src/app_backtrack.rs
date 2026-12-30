@@ -128,11 +128,26 @@ impl App {
     /// If browsing is active, Left/Right steps selection, Esc cancels, and Enter
     /// confirms. Otherwise, Esc begins preview mode and all other events are forwarded to the
     /// overlay.
-    pub(crate) async fn handle_backtrack_overlay_event(
+    pub(crate) fn handle_backtrack_overlay_event(
         &mut self,
         tui: &mut tui::Tui,
         app_server: &mut AppServerSession,
         event: TuiEvent,
+    ) -> Result<bool> {
+        self.handle_backtrack_overlay_event_with_copy(
+            tui,
+            app_server,
+            event,
+            crate::text_selection::BaseCommandCopy::Allowed,
+        )
+    }
+
+    pub(crate) fn handle_backtrack_overlay_event_with_copy(
+        &mut self,
+        tui: &mut tui::Tui,
+        app_server: &mut AppServerSession,
+        event: TuiEvent,
+        base_command_copy: crate::text_selection::BaseCommandCopy,
     ) -> Result<bool> {
         if !matches!(self.overlay, Some(Overlay::Transcript(_))) {
             self.overlay_forward_event(tui, event)?;
@@ -142,7 +157,11 @@ impl App {
             TuiEvent::Key(key) => Some(key),
             _ => None,
         };
-        let handled = self.handle_legacy_transcript_event(tui, app_server, event)?;
+        let selection_event = match event {
+            TuiEvent::Key(key) => TuiEvent::Key(base_command_copy.selection_key(key)),
+            event => event,
+        };
+        let handled = self.handle_legacy_transcript_event(tui, app_server, selection_event)?;
         if let Some(key) = activation
             && self.dot_composer_focused()
         {
@@ -733,6 +752,10 @@ pub(crate) fn backtrack_revert_before_turn_id(
                 bail!("the selected transcript prompt no longer matches the persisted thread");
             }
             (prompt.mention_bindings, prompt.text_elements) = recalled_mentions(content);
+            // Match the original transcript first. Only the editable copy gets quote framing.
+            if let Some(text) = display.editable_reply_text() {
+                prompt.text = text;
+            }
 
             let before_turn_id = turn.id.clone();
             turns.truncate(turn_index);
@@ -1221,6 +1244,30 @@ mod tests {
             .expect("the visible prompt after a nested review should resolve"),
             "turn-2".to_string()
         );
+    }
+
+    #[test]
+    fn backtrack_matches_the_display_before_restoring_a_question_for_editing() {
+        let mut selected = turn("t", TurnStatus::Completed, /*user_messages*/ 1);
+        let ThreadItemPayload::UserMessage { content, .. } = &mut selected.items[0].payload else {
+            unreachable!()
+        };
+        *content = vec![UserInput::Text {
+            text: r#"<send_user_message_question_reply>{"questionItemId":"a","question":"Use $prompt?","answer":"No, use $other"}</send_user_message_question_reply>"#.into(),
+            text_elements: Vec::new(),
+        }];
+        let mut visible = prompt("> Use $prompt?\n\nNo, use $other");
+        backtrack_revert_before_turn_id(
+            MentionProjection::Unchanged,
+            &mut vec![selected],
+            &[],
+            /*nth_user_message*/ 0,
+            &mut visible,
+        )
+        .unwrap();
+        assert_eq!(visible.text, "> Re: Use $prompt?\n\nNo, use $other");
+        let mentions = codex_skills::extract_tool_mentions(&visible.text);
+        assert_eq!(mentions.plain_names().collect::<Vec<_>>(), ["other"]);
     }
 
     #[test]

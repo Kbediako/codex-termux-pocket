@@ -4,6 +4,7 @@
 use crate::style::accent_color;
 use std::collections::HashSet;
 
+use crate::bottom_pane::TranscriptFocus;
 use crate::bottom_pane::TranscriptFooter;
 use crate::key_hint::KeyBindingListExt;
 use crate::keymap::ListAction;
@@ -21,7 +22,6 @@ pub(super) struct Disclosure {
     pub(super) resume_after_approval: Option<(ThreadId, String)>,
     // Resolve against the next layout, once a toggled live row has also been rebuilt.
     pub(super) anchor_control: Option<(EntryKey, usize)>,
-    pub(super) clamp_after_collapse: bool,
     pub(super) live_ids: Vec<String>,
     pub(super) keymap: RuntimeKeymap,
 }
@@ -33,7 +33,6 @@ impl Default for Disclosure {
             focused: None,
             resume_after_approval: None,
             anchor_control: None,
-            clamp_after_collapse: false,
             live_ids: Vec::new(),
             keymap: RuntimeKeymap::defaults(),
         }
@@ -215,7 +214,7 @@ impl TranscriptView {
         {
             return None;
         }
-        let visible = self.visible.get(usize::from(point.y - self.area.y))?;
+        let visible = self.visible_row(point.y)?;
         let control = visible.layout.disclosure_row()?;
         if visible.row != control
             && !(visible.row == control + 1 && visible.layout.first_command.is_some())
@@ -437,6 +436,7 @@ impl TranscriptView {
             .visible
             .iter()
             .any(|visible| visible.row == row && visible.key == self.entry_key(cells, index));
+        self.history_scroll = HistoryScroll::Idle;
         self.disclosure.focus(self.entry_key(cells, index), ids);
         if !visible {
             self.jump_to_entry(cells, index);
@@ -535,7 +535,8 @@ impl TranscriptView {
         } else {
             self.disclosure.expanded.extend(ids.iter().cloned());
         }
-        self.disclosure.clamp_after_collapse = collapsing;
+        self.clamp_after_layout = collapsing;
+        self.history_scroll = HistoryScroll::Idle;
         self.disclosure.focus(key, ids);
         self.position = Position::Reading(anchor);
         self.cache.clear();
@@ -586,7 +587,7 @@ impl TranscriptView {
         Some(TranscriptFooter {
             text: text.into(),
             cursor_column: None,
-            is_interactive: true,
+            focus: TranscriptFocus::Keyboard,
         })
     }
 }

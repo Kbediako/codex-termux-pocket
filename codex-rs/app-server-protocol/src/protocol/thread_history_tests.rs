@@ -8,6 +8,7 @@ use crate::protocol::v2::AsyncUserInputQuestion;
 use crate::protocol::v2::CommandAction;
 use crate::protocol::v2::CommandExecutionSource;
 use crate::protocol::v2::FileUpdateChange;
+use crate::protocol::v2::MessageFileEnvironment;
 use crate::protocol::v2::PatchApplyStatus;
 use crate::protocol::v2::PatchChangeKind;
 use crate::protocol::v2::WebSearchAction;
@@ -16,6 +17,8 @@ use codex_extension_items::image_generation::ImageGenerationInputImage;
 use codex_extension_items::sleep::SleepItem as CoreSleepItem;
 use codex_protocol::ThreadId;
 use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem as CoreDynamicToolCallOutputContentItem;
+use codex_protocol::items::AgentMessageContent;
+use codex_protocol::items::AgentMessageItem;
 use codex_protocol::items::CommandExecutionItem as CoreCommandExecutionItem;
 use codex_protocol::items::CommandExecutionStatus as CoreCommandExecutionStatus;
 use codex_protocol::items::EnteredReviewModeItem as CoreEnteredReviewModeItem;
@@ -58,10 +61,13 @@ use codex_protocol::protocol::UserMessageEvent;
 use codex_protocol::protocol::WebSearchBeginEvent;
 use codex_protocol::protocol::WebSearchEndEvent;
 use codex_protocol::review_format::REVIEW_FALLBACK_MESSAGE;
+use codex_protocol::user_input::ByteRange;
+use codex_protocol::user_input::TextElement;
 use codex_protocol::user_input::UserInput as CoreUserInput;
 use codex_rollout::CompactedItem;
 use codex_utils_absolute_path::test_support::PathBufExt;
 use codex_utils_absolute_path::test_support::test_path_buf;
+use codex_utils_path_uri::LegacyAppPathString;
 use pretty_assertions::assert_eq;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -154,6 +160,7 @@ fn builds_multiple_turns_with_reasoning_items() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::AgentReasoning(AgentReasoningEvent {
             text: "thinking".into(),
@@ -169,6 +176,7 @@ fn builds_multiple_turns_with_reasoning_items() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
     ];
 
@@ -212,6 +220,8 @@ fn builds_multiple_turns_with_reasoning_items() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
+            intelligent_ui: None,
         }
     );
     assert_eq!(
@@ -248,6 +258,8 @@ fn builds_multiple_turns_with_reasoning_items() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
+            intelligent_ui: None,
         }
     );
 }
@@ -359,6 +371,30 @@ fn review_mode_items_replay_without_turn_started() {
             },
         ]
     );
+}
+
+#[test]
+fn legacy_history_preserves_text_elements_on_blank_messages() {
+    let element = TextElement::new(ByteRange { start: 0, end: 0 }, Some("selection".into()));
+    for message in ["", " \t"] {
+        let turns = build_turns_from_rollout_items(&[RolloutItem::EventMsg(
+            EventMsg::UserMessage(UserMessageEvent {
+                message: message.into(),
+                text_elements: vec![element.clone()],
+                ..Default::default()
+            }),
+        )]);
+        let ThreadItemPayload::UserMessage { content, .. } = &turns[0].items[0].payload else {
+            panic!("expected a user message");
+        };
+        assert_eq!(
+            content,
+            &[UserInput::Text {
+                text: message.into(),
+                text_elements: vec![element.clone().into()],
+            }]
+        );
+    }
 }
 
 #[test]
@@ -598,11 +634,18 @@ fn indexed_items_stay_with_their_turn_after_rollback() {
 
 #[test]
 fn rebuilds_extension_image_generation_item_from_persisted_completion() {
+    use codex_utils_path_uri::EnvironmentPathUri;
+    use codex_utils_path_uri::PathUri;
+
     let turn_id = "turn-1";
     let thread_id = ThreadId::new();
     let saved_path = test_path_buf("/tmp/image-1.png").abs();
+    let saved_path_uri = Box::new(
+        EnvironmentPathUri::new("output".into(), PathUri::from_abs_path(&saved_path)).unwrap(),
+    );
     let input_images = vec![ImageGenerationInputImage {
         path: test_path_buf("/tmp/reference.png").abs().into(),
+        path_uri: None,
         sha256: "ab".repeat(32),
     }];
     let events = vec![
@@ -617,11 +660,13 @@ fn rebuilds_extension_image_generation_item_from_persisted_completion() {
                     status: "completed".to_string(),
                     revised_prompt: Some("A blue square".to_string()),
                     image: GeneratedImageRef::Inline {
-                        result: "cG5n".to_string(),
+                        result: Arc::from("cG5n"),
                     },
                     transparent_background: Some(true),
                     failure: None,
-                    saved_path: Some(saved_path.clone()),
+                    saved_path: Some(saved_path.clone().into()),
+                    saved_path_display: None,
+                    saved_path_uri: Some(saved_path_uri.clone()),
                     input_images: input_images.clone(),
                     imagegen_request_id: None,
                     generation_id: None,
@@ -651,11 +696,13 @@ fn rebuilds_extension_image_generation_item_from_persisted_completion() {
             status: "completed".to_string(),
             revised_prompt: Some("A blue square".to_string()),
             image: GeneratedImageRef::Inline {
-                result: "cG5n".to_string(),
+                result: Arc::from("cG5n"),
             },
             transparent_background: Some(true),
             failure: None,
-            saved_path: Some(saved_path),
+            saved_path: Some(saved_path.into()),
+            saved_path_display: None,
+            saved_path_uri: Some(saved_path_uri),
             input_images,
             imagegen_request_id: None,
             generation_id: None,
@@ -849,7 +896,7 @@ fn preserves_user_message_client_id_from_legacy_event() {
 }
 
 #[test]
-fn preserves_agent_message_phase_delivery_and_questions_in_history() {
+fn preserves_agent_message_metadata_in_legacy_history() {
     let questions = vec![
         AsyncUserInputQuestion {
             title: "Which environment?".into(),
@@ -860,16 +907,28 @@ fn preserves_agent_message_phase_delivery_and_questions_in_history() {
             options: None,
         },
     ];
-    let events = vec![EventMsg::AgentMessage(AgentMessageEvent {
+    let environment = MessageFileEnvironment {
+        environment_id: String::from("desktop"),
+        cwd: Some(LegacyAppPathString::from_string("/workspace/repo/src")),
+        workspace_roots: vec![LegacyAppPathString::from_string("/workspace")],
+    };
+    let message = AgentMessageItem {
         moderation: None,
-        message: "Final reply".into(),
+        id: String::from("agent-1"),
+        content: vec![AgentMessageContent::Text {
+            text: String::from("Final reply"),
+        }],
         phase: Some(CoreMessagePhase::FinalAnswer),
         memory_citation: None,
         delivery: Some(AgentMessageDelivery::Async),
         questions: Some(questions.clone()),
-    })];
-
-    let items = events
+        file_environment: Some(environment.clone()),
+        content_format: None,
+        rendering: None,
+    };
+    let wire = serde_json::to_vec(&message.as_legacy_events()).unwrap();
+    let items = serde_json::from_slice::<Vec<EventMsg>>(&wire)
+        .unwrap()
         .into_iter()
         .map(RolloutItem::EventMsg)
         .collect::<Vec<_>>();
@@ -885,6 +944,8 @@ fn preserves_agent_message_phase_delivery_and_questions_in_history() {
             memory_citation: None,
             delivery: Some(AgentMessageDelivery::Async),
             questions: Some(questions),
+            file_environment: Some(environment),
+            intelligent_ui: None,
         }
     );
 }
@@ -901,6 +962,12 @@ fn replays_file_backed_image_generation_end_events_into_turn_history() {
             serde_json::json!({"nestedKey": [0, false, null]}),
         ),
     ]);
+    // The original OS is different and this old event has no owner.
+    let foreign = if cfg!(windows) {
+        "/tmp/ig_123.png"
+    } else {
+        r"C:\tmp\ig_123.png"
+    };
     let items = vec![
             RolloutItem::EventMsg(turn_started("turn-image")),
             RolloutItem::EventMsg(user_message("generate an image")),
@@ -918,8 +985,10 @@ fn replays_file_backed_image_generation_end_events_into_turn_history() {
                         resets_at: Some(1_786_150_800),
                     },
                 ),
-                saved_path: Some(test_path_buf("/tmp/ig_123.png").abs()),
+                saved_path: Some(codex_utils_path_uri::LegacyAppPathString::from_string(foreign)),
+                saved_path_uri: None,
                 input_images: vec![ImageGenerationInputImage {
+                    path_uri: None,
                     path: test_path_buf("/tmp/reference.png").abs().into(),
                     sha256: "ab".repeat(32),
                 }],
@@ -966,11 +1035,14 @@ fn replays_file_backed_image_generation_end_events_into_turn_history() {
                                 resets_at: Some(1_786_150_800),
                             },
                         ),
-                        saved_path: Some(test_path_buf("/tmp/ig_123.png").abs()),
+                        saved_path: None,
+                        saved_path_display: Some(foreign.into()),
+                        saved_path_uri: None,
                         input_images: vec![ImageGenerationInputImage {
-                    path: test_path_buf("/tmp/reference.png").abs().into(),
-                    sha256: "ab".repeat(32),
-                }],
+                            path_uri: None,
+                            path: test_path_buf("/tmp/reference.png").abs().into(),
+                            sha256: "ab".repeat(32),
+                        }],
                         imagegen_request_id: None,
                         generation_id: None,
                         image_metadata,
@@ -997,6 +1069,7 @@ fn splits_reasoning_when_interleaved() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::AgentReasoning(AgentReasoningEvent {
             text: "second summary".into(),
@@ -1041,6 +1114,7 @@ fn marks_turn_as_interrupted_when_aborted() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::TurnAborted(TurnAbortedEvent {
             root_turn_id: None,
@@ -1060,6 +1134,7 @@ fn marks_turn_as_interrupted_when_aborted() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
     ];
 
@@ -1094,6 +1169,8 @@ fn marks_turn_as_interrupted_when_aborted() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
+            intelligent_ui: None,
         }
     );
 
@@ -1121,6 +1198,8 @@ fn marks_turn_as_interrupted_when_aborted() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
+            intelligent_ui: None,
         }
     );
 }
@@ -1136,6 +1215,7 @@ fn drops_last_turns_on_thread_rollback() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         user_message("Second"),
         EventMsg::AgentMessage(AgentMessageEvent {
@@ -1145,6 +1225,7 @@ fn drops_last_turns_on_thread_rollback() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::ThreadRolledBack(ThreadRolledBackEvent { num_turns: 1 }),
         user_message("Third"),
@@ -1155,6 +1236,7 @@ fn drops_last_turns_on_thread_rollback() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
     ];
 
@@ -1188,6 +1270,8 @@ fn drops_last_turns_on_thread_rollback() {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                file_environment: None,
+                intelligent_ui: None,
             },
         ]
     );
@@ -1210,6 +1294,8 @@ fn drops_last_turns_on_thread_rollback() {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                file_environment: None,
+                intelligent_ui: None,
             },
         ]
     );
@@ -1226,6 +1312,7 @@ fn thread_rollback_clears_all_turns_when_num_turns_exceeds_history() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         user_message("Two"),
         EventMsg::AgentMessage(AgentMessageEvent {
@@ -1235,6 +1322,7 @@ fn thread_rollback_clears_all_turns_when_num_turns_exceeds_history() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::ThreadRolledBack(ThreadRolledBackEvent { num_turns: 99 }),
     ];
@@ -1583,13 +1671,14 @@ fn reconstructs_declined_exec_and_patch_items() {
             status: CoreExecCommandStatus::Declined,
         }),
         EventMsg::PatchApplyEnd(PatchApplyEndEvent {
+            environment_cwd: None,
             call_id: "patch-declined".into(),
             turn_id: "turn-1".into(),
             stdout: String::new(),
             stderr: "patch rejected by user".into(),
             success: false,
             changes: [(
-                PathBuf::from("README.md"),
+                "README.md".into(),
                 codex_protocol::protocol::FileChange::Add {
                     content: "hello\n".into(),
                 },
@@ -1634,6 +1723,7 @@ fn reconstructs_declined_exec_and_patch_items() {
         ThreadItemPayload::FileChange {
             id: "patch-declined".into(),
             changes: vec![FileUpdateChange {
+                path_uri: None,
                 path: "README.md".into(),
                 kind: PatchChangeKind::Add,
                 diff: "hello\n".into(),
@@ -2054,11 +2144,15 @@ fn patch_apply_begin_records_file_change() {
         turn_started(turn_id),
         user_message("apply patch"),
         EventMsg::PatchApplyBegin(PatchApplyBeginEvent {
+            environment_cwd: Some(codex_utils_path_uri::RegisteredPath::new(
+                "build".into(),
+                "file:///work".parse().unwrap(),
+            )),
             call_id: "patch-call".into(),
             turn_id: turn_id.to_string(),
             auto_approved: false,
             changes: [(
-                PathBuf::from("README.md"),
+                "README.md".into(),
                 codex_protocol::protocol::FileChange::Add {
                     content: "hello\n".into(),
                 },
@@ -2089,6 +2183,7 @@ fn patch_apply_begin_records_file_change() {
             &ThreadItemPayload::FileChange {
                 id: "patch-call".into(),
                 changes: vec![FileUpdateChange {
+                    path_uri: Some("env://build/work/README.md".to_owned().try_into().unwrap()),
                     path: "README.md".into(),
                     kind: PatchChangeKind::Add,
                     diff: "hello\n".into(),
@@ -2107,11 +2202,12 @@ fn apply_patch_approval_request_records_file_change() {
         turn_started(turn_id),
         user_message("apply patch"),
         EventMsg::ApplyPatchApprovalRequest(ApplyPatchApprovalRequestEvent {
+            environment_cwd: None,
             call_id: "patch-call".into(),
             turn_id: turn_id.to_string(),
             started_at_ms: 1_250,
             changes: [(
-                PathBuf::from("README.md"),
+                "README.md".into(),
                 codex_protocol::protocol::FileChange::Add {
                     content: "hello\n".into(),
                 },
@@ -2145,6 +2241,7 @@ fn apply_patch_approval_request_records_file_change() {
             &ThreadItemPayload::FileChange {
                 id: "patch-call".into(),
                 changes: vec![FileUpdateChange {
+                    path_uri: None,
                     path: "README.md".into(),
                     kind: PatchChangeKind::Add,
                     diff: "hello\n".into(),
@@ -2171,6 +2268,7 @@ fn late_turn_complete_does_not_close_active_turn() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         turn_completed("turn-b"),
     ];
@@ -2310,6 +2408,7 @@ fn late_turn_aborted_does_not_interrupt_active_turn() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
     ];
 
@@ -2546,6 +2645,7 @@ fn rollback_failed_error_does_not_mark_turn_failed() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::Error(ErrorEvent {
             misalignment: None,
@@ -3218,4 +3318,41 @@ fn changed_rollout_items_drop_prior_changes_for_removed_turns() {
             removed_turn_ids: vec!["turn-a".into()],
         }
     );
+}
+
+#[test]
+fn viewed_image_never_substitutes_a_different_native_filename() {
+    use codex_protocol::items::ImageViewItem;
+    use codex_utils_path_uri::EnvironmentPathUri;
+    use codex_utils_path_uri::PathUri;
+
+    for (id, file, expected) in [
+        ("build", "file:///D:/repo/chart.png", r"D:\repo\chart.png"),
+        ("build", "file:///D:/NUL.png", r"[remote] D:\NUL.png"),
+        ("build", "file:///tmp/%FE/a.png", "file:///tmp/%FE/a.png"),
+        ("build", "file:///tmp/%EF%BF%BD/a.png", "/tmp/�/a.png"),
+        ("Build_1", "file:///tmp/a.png", "[remote] /tmp/a.png"),
+    ] {
+        let path = PathUri::parse(file).expect("image path");
+        let owner = (!expected.starts_with("[remote] "))
+            .then(|| EnvironmentPathUri::new(id.into(), path.clone()).unwrap());
+        let image = CoreTurnItem::ImageView(ImageViewItem {
+            id: "image".into(),
+            path,
+            environment_id: Some(id.into()),
+        });
+        let mut history = ThreadHistoryBuilder::new();
+        history.handle_event(&turn_started("turn"));
+        for event in image.as_legacy_events(/*show_raw_agent_reasoning*/ false) {
+            history.handle_event(&event);
+        }
+        let live = ThreadItemPayload::from(image);
+        let turn = history.turn_snapshot("turn").expect("replayed turn");
+        assert_eq!(turn.item_payloads().next(), Some(&live));
+        let ThreadItemPayload::ImageView { path, path_uri, .. } = live else {
+            panic!("expected an image");
+        };
+        assert_eq!(path.as_str(), expected);
+        assert_eq!(path_uri, owner);
+    }
 }

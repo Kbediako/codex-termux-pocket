@@ -12,17 +12,17 @@ impl App {
     ) -> Result<Option<CyberAccessProgram>, String> {
         let side_chat = self.chat_widget.side_conversation_active()
             || self.threads.side_threads.contains_key(&thread_id);
-        // Omission allows the server to pick Daybreak, even when the side chat shows Off.
-        if side_chat && self.chat_widget.catalog_requires_daybreak(model) {
-            return Err(format!(
-                "{model} requires Daybreak. Side chats need a model with Standard access."
-            ));
+        let catalog = self.chat_widget.model_catalog();
+        let models = catalog.models();
+        let eligible = self.chat_widget.daybreak_account_eligible();
+        if side_chat {
+            return crate::daybreak::side_chat_program_for_turn(models, model, eligible);
         }
         crate::daybreak::program_for_turn(
-            self.chat_widget.model_catalog().models(),
+            models,
             model,
-            self.chat_widget.daybreak_account_eligible(),
-            !side_chat && self.chat_widget.daybreak_enabled_for_model(model),
+            eligible,
+            Some(self.chat_widget.daybreak_enabled_for_model(model)),
         )
     }
 
@@ -153,6 +153,10 @@ impl App {
         thread_id: ThreadId,
         enabled: bool,
     ) -> bool {
+        if enabled && let Some(message) = self.chat_widget.daybreak_enable_error() {
+            self.chat_widget.add_error_message(message);
+            return false;
+        }
         if !self
             .set_thread_daybreak(app_server, thread_id, enabled)
             .await
@@ -171,7 +175,7 @@ impl App {
             )
             .await
         {
-            Ok(()) => match crate::config_update::read_effective_config(
+            Ok(_) => match crate::config_update::read_effective_config(
                 app_server.request_handle(),
                 self.chat_widget
                     .config_ref()

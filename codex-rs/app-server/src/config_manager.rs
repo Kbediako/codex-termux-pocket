@@ -22,7 +22,7 @@ use codex_core::GuardianPolicyLoader;
 use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
 use codex_core::config::ConfigOverrides;
-use codex_core::config::McpLaunchCwds;
+use codex_core::config::McpLaunchSettings;
 use codex_core::config::ProjectLayers;
 use codex_exec_server::LOCAL_FS;
 use codex_features::feature_for_key;
@@ -76,7 +76,7 @@ pub(crate) struct ConfigManager {
     device_url: Arc<OnceLock<Option<String>>>,
     cloud_config_bundle: Arc<RwLock<CloudConfigBundleLoader>>,
     arg0_paths: Arg0DispatchPaths,
-    mcp_launch_cwds: Arc<McpLaunchCwds>,
+    mcp_launch_settings: Arc<McpLaunchSettings>,
     thread_config_loader: Arc<dyn ThreadConfigLoader>,
     network_policy: codex_http_client::NetworkPolicyController,
     local_network_policy: codex_http_client::NetworkPolicyController,
@@ -150,7 +150,7 @@ impl ConfigManager {
             device_url: Arc::default(),
             cloud_config_bundle: Arc::new(RwLock::new(cloud_config_bundle)),
             arg0_paths,
-            mcp_launch_cwds: Arc::default(),
+            mcp_launch_settings: Arc::default(),
             thread_config_loader,
             network_policy,
             local_network_policy: Default::default(),
@@ -173,8 +173,8 @@ impl ConfigManager {
         )
     }
 
-    pub(crate) fn with_mcp_launch_cwds(mut self, cwds: McpLaunchCwds) -> Self {
-        self.mcp_launch_cwds = Arc::new(cwds);
+    pub(crate) fn with_mcp_launch_settings(mut self, settings: McpLaunchSettings) -> Self {
+        self.mcp_launch_settings = Arc::new(settings);
         self
     }
 
@@ -226,6 +226,10 @@ impl ConfigManager {
 
     pub(crate) fn loader_overrides(&self) -> &LoaderOverrides {
         &self.loader_overrides
+    }
+
+    pub(crate) fn strict_config(&self) -> bool {
+        self.strict_config
     }
 
     pub(crate) fn current_cli_overrides(&self) -> Vec<(String, TomlValue)> {
@@ -1000,6 +1004,15 @@ impl ConfigManager {
         &self,
         cwd: Option<AbsolutePathBuf>,
     ) -> std::io::Result<ConfigLayerStack> {
+        self.load_config_layers_with_overrides(cwd, self.loader_overrides().clone())
+            .await
+    }
+
+    pub(crate) async fn load_config_layers_with_overrides(
+        &self,
+        cwd: Option<AbsolutePathBuf>,
+        loader_overrides: LoaderOverrides,
+    ) -> std::io::Result<ConfigLayerStack> {
         let policy_load = self.refresh_application_network_policy().await?;
         let result = load_config_layers_state(
             LOCAL_FS.as_ref(),
@@ -1007,7 +1020,7 @@ impl ConfigManager {
             cwd,
             &self.current_cli_overrides(),
             codex_config::ConfigLoadOptions {
-                loader_overrides: self.loader_overrides().clone(),
+                loader_overrides,
                 strict_config: self.strict_config,
                 cloud_config_bundle: policy_load.cloud_config.clone(),
             },
@@ -1050,7 +1063,7 @@ impl ConfigManager {
         config.config_layer_stack.user_config_generation = generation;
         config.codex_self_exe = self.arg0_paths.codex_self_exe.clone();
         config.codex_linux_sandbox_exe = self.arg0_paths.codex_linux_sandbox_exe.clone();
-        config.mcp_launch_cwds = Arc::clone(&self.mcp_launch_cwds);
+        config.mcp_launch_settings = Arc::clone(&self.mcp_launch_settings);
     }
 
     #[cfg(test)]

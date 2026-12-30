@@ -315,7 +315,7 @@ impl ThreadMetadataSync {
                         );
                     } else if let TurnItem::FunctionCallOutput(output) = &event.item
                         && !self.preview_seen
-                        && let Some(preview) = codex_state::delegated_output_preview(output)
+                        && let Some(preview) = codex_state::delivered_prompt_preview(output)
                     {
                         self.preview_seen = true;
                         update.preview = Some(preview);
@@ -492,6 +492,7 @@ mod tests {
     use codex_protocol::protocol::UserMessageEvent;
     use codex_protocol::user_input::UserInput;
     use codex_rollout::CompactedItem;
+    use codex_rollout::RolloutImageMode;
     use pretty_assertions::assert_eq;
 
     use super::*;
@@ -517,6 +518,7 @@ mod tests {
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
+            short_environment_ids: false,
             history_mode: ThreadHistoryMode::Legacy,
             history_base: None,
             last_inherited_turn_id: None,
@@ -525,6 +527,7 @@ mod tests {
             initial_window_id: codex_protocol::ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,
             metadata: ThreadPersistenceMetadata {
+                rollout_image_mode: RolloutImageMode::Inline,
                 cwd: None,
                 model_provider: "test-provider".to_string(),
                 memory_mode: ThreadMemoryMode::Enabled,
@@ -923,6 +926,7 @@ mod tests {
                 cwd: None,
                 model_provider: "test-provider".to_string(),
                 memory_mode: ThreadMemoryMode::Enabled,
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         }
     }

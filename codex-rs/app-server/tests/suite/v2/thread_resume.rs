@@ -56,7 +56,6 @@ use codex_app_server_protocol::ThreadGoalGetParams;
 use codex_app_server_protocol::ThreadGoalGetResponse;
 use codex_app_server_protocol::ThreadGoalSetResponse;
 use codex_app_server_protocol::ThreadGoalStatus;
-use codex_app_server_protocol::ThreadGoalUpdatedNotification;
 use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadListResponse;
@@ -132,6 +131,7 @@ use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnStartedEvent;
 use codex_protocol::turn_input::CyberAccessProgram as ProtocolCyberAccessProgram;
+use codex_protocol::turn_input::CyberAccessProgram::DaybreakBlue;
 use codex_protocol::turn_input::CyberAccessProgram::DaybreakRed;
 use codex_protocol::turn_input::CyberAccessProgram::Standard;
 use codex_protocol::user_input::ByteRange;
@@ -159,6 +159,7 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use test_case::test_case;
@@ -190,19 +191,33 @@ const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 #[cfg(not(windows))]
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-#[test_case(true, false, None, Standard, Some(true); "live thread excluded from propagation")]
-#[test_case(true, true, None, Standard, Some(true); "resumed thread")]
-#[test_case(true, true, Some("test-key"), Standard, Some(true); "resumed API key thread")]
-#[test_case(false, false, None, Standard, Some(true); "propagation disabled")]
-#[test_case(true, false, None, DaybreakRed, Some(false); "required Daybreak with saved off")]
-#[test_case(true, false, None, DaybreakRed, None; "required Daybreak with no saved choice")]
+enum GoalThread {
+    Live,
+    Updated,
+    Resumed,
+    ResumedApiKey,
+    SwitchedAccount,
+}
+
+#[test_case(true, GoalThread::Updated, Some(&[Standard, DaybreakBlue]), Some(true), Some(Standard); "live thread")]
+#[test_case(true, GoalThread::Resumed, Some(&[Standard, DaybreakBlue]), Some(false), Some(Standard); "resumed thread")]
+#[test_case(true, GoalThread::ResumedApiKey, Some(&[Standard, DaybreakBlue]), Some(false), Some(Standard); "resumed API key thread")]
+#[test_case(true, GoalThread::SwitchedAccount, Some(&[Standard, DaybreakBlue]), Some(true), Some(Standard); "saved off after an account switch")]
+#[test_case(false, GoalThread::Live, Some(&[Standard]), Some(true), None; "propagation disabled")]
+#[test_case(true, GoalThread::Live, Some(&[DaybreakRed]), Some(false), Some(DaybreakRed); "required Daybreak with saved off")]
+#[test_case(true, GoalThread::Live, Some(&[DaybreakRed]), None, Some(DaybreakRed); "required Daybreak with no saved choice")]
+#[test_case(true, GoalThread::Live, Some(&[Standard]), Some(true), Some(Standard); "saved on with a Standard-only model")]
+#[test_case(true, GoalThread::Live, Some(&[]), Some(false), Some(Standard); "saved off with empty metadata")]
+#[test_case(true, GoalThread::Live, Some(&[]), Some(true), None; "saved on with empty metadata")]
+#[test_case(true, GoalThread::Live, Some(&[]), None, None; "unset with empty metadata")]
+#[test_case(true, GoalThread::Live, None, Some(false), Some(Standard); "saved off with missing metadata")]
 #[tokio::test]
 async fn external_goal_uses_current_daybreak_setting(
     propagation: bool,
-    restart: bool,
-    api_key: Option<&str>,
-    only_program: ProtocolCyberAccessProgram,
+    scenario: GoalThread,
+    programs: Option<&[ProtocolCyberAccessProgram]>,
     initial_choice: Option<bool>,
+    expected: Option<ProtocolCyberAccessProgram>,
 ) -> Result<()> {
     let server = responses::start_sse_server().await;
     let response = responses::mount_sse_once(
@@ -221,9 +236,10 @@ async fn external_goal_uses_current_daybreak_setting(
         .iter_mut()
         .find(|model| model.slug == "gpt-5.5")
         .expect("bundled test model");
-    model.available_access_programs = Some(ModelAccessPrograms {
-        cyber: vec![only_program],
+    model.available_access_programs = programs.map(|programs| ModelAccessPrograms {
+        cyber: programs.to_vec(),
         daybreak_availability: Default::default(),
+        has_unknown_cyber_programs: false,
     });
     std::fs::write(&catalog_path, serde_json::to_vec(&catalog)?)?;
     std::fs::write(
@@ -245,19 +261,25 @@ enable_request_compression = false
             serde_json::to_string(&catalog_path)?,
         ),
     )?;
-    if let Some(api_key) = api_key {
+    let login = |account: &str| {
+        write_chatgpt_auth(
+            home.path(),
+            ChatGptAuthFixture::new("chatgpt-test-token")
+                .plan_type("pro")
+                .chatgpt_account_id(account)
+                .account_id(account),
+            AuthCredentialsStoreMode::File,
+        )
+    };
+    if matches!(scenario, GoalThread::ResumedApiKey) {
         login_with_api_key(
             home.path(),
-            api_key,
+            "test-key",
             AuthCredentialsStoreMode::File,
             AuthKeyringBackendKind::default(),
         )?;
     } else {
-        write_chatgpt_auth(
-            home.path(),
-            ChatGptAuthFixture::new("chatgpt-test-token").plan_type("pro"),
-            AuthCredentialsStoreMode::File,
-        )?;
+        login("account-a")?;
     }
     let start = || {
         TestAppServer::builder()
@@ -274,10 +296,42 @@ enable_request_compression = false
         })
         .await?
         .thread;
-    assert_eq!(thread.daybreak_program_propagation_enrolled, Some(false));
+    assert_eq!(
+        thread.daybreak_program_propagation_enrolled,
+        Some(propagation)
+    );
 
-    for resume in [false, true] {
-        let goal_params = if resume {
+    let mut goal_params =
+        json!({"threadId": thread.id, "objective": "Original goal", "tokenBudget": 100});
+    if !matches!(scenario, GoalThread::Live) {
+        // A paused goal materializes the thread before a preference change or restart.
+        goal_params["status"] = json!("paused");
+        let request = app
+            .send_raw_request("thread/goal/set", Some(goal_params))
+            .await?;
+        let _: ThreadGoalSetResponse =
+            timeout(DEFAULT_READ_TIMEOUT, app.read_response(request)).await??;
+        if !matches!(scenario, GoalThread::Updated) {
+            assert!(app.shutdown_gracefully().await?.success());
+            if matches!(scenario, GoalThread::SwitchedAccount) {
+                login("account-b")?;
+            }
+            app = start().await?;
+            let request = app
+                .send_thread_resume_request(ThreadResumeParams {
+                    thread_id: thread.id.clone(),
+                    ..Default::default()
+                })
+                .await?;
+            let resumed: ThreadResumeResponse =
+                timeout(DEFAULT_READ_TIMEOUT, app.read_response(request)).await??;
+            assert_eq!(
+                resumed.thread.daybreak_program_propagation_enrolled,
+                Some(propagation)
+            );
+            assert_eq!(resumed.thread.daybreak_enabled, initial_choice);
+        }
+        if matches!(scenario, GoalThread::Updated | GoalThread::SwitchedAccount) {
             let request = app
                 .send_thread_metadata_update_request(ThreadMetadataUpdateParams {
                     thread_id: thread.id.clone(),
@@ -289,68 +343,32 @@ enable_request_compression = false
             let update: ThreadMetadataUpdateResponse =
                 timeout(DEFAULT_READ_TIMEOUT, app.read_response(request)).await??;
             assert_eq!(update.thread.daybreak_enabled, Some(false));
-            if restart {
-                assert!(app.shutdown_gracefully().await?.success());
-                app = start().await?;
-                let resumed: ThreadResumeResponse = app
-                    .request(|request_id| ClientRequest::ThreadResume {
-                        request_id,
-                        params: ThreadResumeParams {
-                            thread_id: thread.id.clone(),
-                            ..Default::default()
-                        },
-                    })
-                    .await?;
-                assert_eq!(
-                    resumed.thread.daybreak_program_propagation_enrolled,
-                    Some(false)
-                );
-                assert_eq!(resumed.thread.daybreak_enabled, Some(false));
-            }
-            json!({"threadId": thread.id, "status": "active"})
-        } else {
-            json!({"threadId": thread.id, "objective": "Original goal", "tokenBudget": 100})
-        };
-        let request = app
-            .send_raw_request("thread/goal/set", Some(goal_params))
-            .await?;
-        let goal: ThreadGoalSetResponse =
-            timeout(DEFAULT_READ_TIMEOUT, app.read_response(request)).await??;
-        assert_eq!(goal.goal.objective, "Original goal");
-        let completed: TurnCompletedNotification = timeout(
-            DEFAULT_READ_TIMEOUT,
-            app.read_notification("turn/completed"),
-        )
-        .await??;
-        if !propagation || resume || only_program == DaybreakRed {
-            assert_eq!(completed.turn.status, TurnStatus::Completed);
-            assert_eq!(
-                response.single_request().body_json().get("access_programs"),
-                propagation.then(|| json!({"cyber": only_program})).as_ref()
-            );
-            break;
         }
-        assert_eq!(completed.turn.status, TurnStatus::Failed);
-        assert_eq!(
-            completed
-                .turn
-                .error
-                .expect("unsupported Daybreak model")
-                .message,
-            "Model gpt-5.5 does not advertise Daybreak support. Turn Daybreak off or choose a compatible model."
-        );
-        timeout(DEFAULT_READ_TIMEOUT, async {
-            loop {
-                let update: ThreadGoalUpdatedNotification =
-                    app.read_notification("thread/goal/updated").await?;
-                if update.goal.status == ThreadGoalStatus::Blocked {
-                    return Ok::<_, anyhow::Error>(());
-                }
-            }
-        })
-        .await??;
-        assert!(response.requests().is_empty());
+        goal_params = json!({"threadId": thread.id, "status": "active"});
     }
+    let request = app
+        .send_raw_request("thread/goal/set", Some(goal_params))
+        .await?;
+    let goal: ThreadGoalSetResponse =
+        timeout(DEFAULT_READ_TIMEOUT, app.read_response(request)).await??;
+    assert_eq!(goal.goal.objective, "Original goal");
+    let completed: TurnCompletedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.read_notification("turn/completed"),
+    )
+    .await??;
+    assert_eq!(completed.turn.status, TurnStatus::Completed);
+    let emitted = response.single_request();
+    if matches!(scenario, GoalThread::SwitchedAccount) {
+        assert_eq!(
+            emitted.header("chatgpt-account-id").as_deref(),
+            Some("account-b")
+        );
+    }
+    assert_eq!(
+        emitted.body_json().get("access_programs"),
+        expected.map(|program| json!({"cyber": program})).as_ref()
+    );
 
     app.shutdown_gracefully().await?;
     Ok(())
@@ -3310,7 +3328,7 @@ async fn thread_resume_redacts_payloads_for_chatgpt_remote_clients() -> Result<(
                 if matches!(
                     &item.image,
                     GeneratedImageRef::Inline { result }
-                        if result == "base64-image-result"
+                        if result.as_ref() == "base64-image-result"
                 )
                     && item.revised_prompt.as_deref() == Some("secret revised prompt")
         )),
@@ -3417,15 +3435,16 @@ fn append_resume_redaction_history(
             }),
         }),
         EventMsg::ImageGenerationEnd(ImageGenerationEndEvent {
+            saved_path_uri: None,
             call_id: "ig-1".to_string(),
             status: "completed".to_string(),
             revised_prompt: Some("secret revised prompt".to_string()),
             image: GeneratedImageRef::Inline {
-                result: "base64-image-result".to_string(),
+                result: Arc::from("base64-image-result"),
             },
             transparent_background: None,
             failure: None,
-            saved_path: Some(test_absolute_path("/tmp/ig-1.png")),
+            saved_path: Some(test_absolute_path("/tmp/ig-1.png").into()),
             input_images: Vec::new(),
             generation_id: None,
             image_metadata: Default::default(),
@@ -4752,10 +4771,14 @@ async fn append_compaction_with_context(path: &Path, cwd: &Path, turn_id: &str) 
     Ok(())
 }
 
-#[test_case(false; "explicit turn start")]
-#[test_case(true; "compaction inside the last turn")]
+#[test_case(false, false; "explicit turn start")]
+#[test_case(true, false; "compaction inside the last turn")]
+#[test_case(false, true; "unreadable history index")]
 #[tokio::test]
-async fn cold_paginated_resume_restores_usage_without_loading_turns(compacted: bool) -> Result<()> {
+async fn cold_paginated_resume_restores_usage_without_loading_turns(
+    compacted: bool,
+    corrupt_history: bool,
+) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     mock_responses_config(&server.uri()).write(codex_home.path())?;
@@ -4809,6 +4832,12 @@ async fn cold_paginated_resume_restores_usage_without_loading_turns(compacted: b
         })),
     )
     .await?;
+    let sqlite = codex_state::SqliteConfig::new_for_testing(codex_home.path().abs());
+    let history_path = sqlite.thread_history_db_path();
+    let damaged_header = [0xff; 512];
+    if corrupt_history {
+        std::fs::write(&history_path, damaged_header)?;
+    }
     let mut app_server = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized()
@@ -4861,6 +4890,20 @@ async fn cold_paginated_resume_restores_usage_without_loading_turns(compacted: b
         .await?;
     let child: ThreadForkResponse = app_server.read_response(id).await?;
     app_server.shutdown_gracefully().await?;
+
+    if corrupt_history {
+        // Inspect the saved turn after shutdown, before a second server can replay it.
+        let recovered = sqlite
+            .open_read_only_pool(&history_path, /*busy_timeout*/ None)
+            .await?;
+        let saved: String =
+            sqlx::query_scalar("SELECT turn_id FROM thread_turns WHERE thread_id = ?")
+                .bind(&notification.thread_id)
+                .fetch_one(&recovered)
+                .await?;
+        assert_eq!(saved, canonical_turn_id);
+        recovered.close().await;
+    }
 
     let mut app_server = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -5089,6 +5132,7 @@ async fn thread_resume_token_usage_replay_ignores_stale_interrupted_tail_turn() 
             "timestamp": meta_rfc3339,
             "type": "event_msg",
             "payload": serde_json::to_value(EventMsg::AgentMessage(AgentMessageEvent {
+                file_environment: None,
                 moderation: None,
                 message: "Still running".to_string(),
                 phase: None,
@@ -5181,6 +5225,7 @@ async fn thread_resume_token_usage_replay_can_belong_to_interrupted_turn() -> Re
             "timestamp": meta_rfc3339,
             "type": "event_msg",
             "payload": serde_json::to_value(EventMsg::AgentMessage(AgentMessageEvent {
+                file_environment: None,
                 moderation: None,
                 message: "Interrupted after usage".to_string(),
                 phase: None,
@@ -5376,6 +5421,7 @@ async fn thread_resume_prefers_persisted_git_metadata_for_local_threads() -> Res
         history_base: None,
         subagent_history_start_ordinal: None,
         multi_agent_version: None,
+        short_environment_ids: false,
         context_window: None,
     };
     std::fs::write(
@@ -5506,6 +5552,7 @@ async fn thread_resume_and_read_interrupt_incomplete_rollout_turn_when_thread_is
             "timestamp": meta_rfc3339,
             "type": "event_msg",
             "payload": serde_json::to_value(EventMsg::AgentMessage(AgentMessageEvent {
+                file_environment: None,
                 moderation: None,
                 message: "Still running".to_string(),
                 phase: None,
@@ -6559,6 +6606,7 @@ async fn thread_resume_replays_pending_file_change_request_approval() -> Result<
     let expected_file_change = ThreadItemPayload::FileChange {
         id: "patch-call".to_string(),
         changes: vec![codex_app_server_protocol::FileUpdateChange {
+            path_uri: Some(super::local_file(&expected_readme_path)),
             path: expected_readme_path.to_string_lossy().into_owned(),
             kind: PatchChangeKind::Add,
             diff: "new line\n".to_string(),

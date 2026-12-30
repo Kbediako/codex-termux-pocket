@@ -45,13 +45,15 @@ pub(super) fn needs_remote_provider_config(mode: crate::ThreadParamsMode, provid
 #[derive(Clone, Copy)]
 pub(super) enum ResumeSource<'a> {
     Active,
+    /// A direct switch may proceed only if it does not take over the terminal.
+    DuringTurn,
     Backend(&'a BackendSettings),
 }
 
 impl ResumeSource<'_> {
     pub(super) fn runtime_overrides(self, app: &App) -> RuntimeOverrides {
         match self {
-            Self::Active => app.runtime_overrides(),
+            Self::Active | Self::DuringTurn => app.runtime_overrides(),
             Self::Backend(settings) => settings.runtime.clone(),
         }
     }
@@ -227,6 +229,7 @@ fn restore_visible_reply(
     } else {
         let mut row = started.cloned().unwrap_or_else(|| {
             ThreadItem::untimed(ThreadItemPayload::AgentMessage {
+                file_environment: None,
                 id: id.to_owned(),
                 text: String::new(),
                 moderation: None,
@@ -234,6 +237,7 @@ fn restore_visible_reply(
                 delivery: None,
                 memory_citation: None,
                 questions: None,
+                intelligent_ui: None,
             })
         });
         if !running && let ThreadItemPayload::AgentMessage { questions, .. } = &mut row.payload {
@@ -950,7 +954,7 @@ impl App {
             }),
         };
         let channel = self.ensure_thread_channel(thread_id);
-        channel.history_may_be_incomplete = true;
+        channel.mark_history_gap();
         if let Err(error) = result {
             if matches!(
                 error.kind(),
@@ -966,6 +970,8 @@ impl App {
             } else {
                 channel.mark_replay_only();
                 self.chat_widget.pause_unavailable_thread();
+                self.chat_widget.pending_cloud_status =
+                    Some(crate::chatwidget::PendingCloudStatus::RecoveryFailed);
                 self.chat_widget.add_error_message(error.to_string());
             }
             return Ok(AppRunControl::Continue);
@@ -1076,7 +1082,6 @@ impl App {
                 self.chat_widget.set_parent_owned_thread();
             }
             self.chat_widget.reconcile_cloud_input(&confirmed);
-            self.chat_widget.prepare_automatic_question_recovery(&turns);
             (latest, active, turns, corrected)
         };
         self.chat_widget.replay_cloud_recovery(
@@ -1110,14 +1115,18 @@ impl App {
         thread: &codex_app_server_protocol::Thread,
     ) -> Option<AppServerStartedThread> {
         // Admission can precede the first turn notification and history page.
-        // A parked turn needs a live resume even if readback still looks blank.
-        if !matches!(thread.status, codex_app_server_protocol::ThreadStatus::Idle) {
+        // A parked turn or an in-flight unsubscribe needs a live resume. A queued
+        // release still has its subscription and may have no rollout to resume.
+        let key = app_server.backend_id().thread(thread_id);
+        if !matches!(thread.status, codex_app_server_protocol::ThreadStatus::Idle)
+            || matches!(
+                self.threads.overview.pending_blank_releases.get(&key),
+                Some(agents_overview::BlankRelease::Unsubscribing(_))
+            )
+        {
             return None;
         }
-        if let Some(parked) = self
-            .threads
-            .parked_stores
-            .get(&app_server.backend_id().thread(thread_id))
+        if let Some(parked) = self.threads.parked_stores.get(&key)
             && parked.store.lock().await.has_parked_turn()
         {
             return None;
@@ -1171,6 +1180,7 @@ impl App {
         }
         // An untouched task may have no rollout to resume yet.
         blank.session.thread_name.clone_from(&thread.name);
+        self.revalidate_cloud_account_skills(app_server).await;
         Some(blank)
     }
 
@@ -1194,6 +1204,7 @@ impl App {
             thread_id,
             model,
             crate::app_server_session::HistoryHydrationScope::PreparedCloud,
+            /*fork_parent*/ None,
         ));
         let prepared = self.wait_for_opening_task(tui, resume).await;
         let resumed = match prepared {
@@ -1207,8 +1218,10 @@ impl App {
                 self.wait_for_opening_task(tui, app_server.commit_cloud_navigation(*candidate))
                     .await
             }
+            Err(error) if error.is::<super::cloud_open::Canceled>() => return Err(error),
             Err(error) => Err(error),
         };
+        self.revalidate_cloud_account_skills(app_server).await;
         let resumed = match resumed {
             Ok(resumed) => resumed,
             Err(error) => {

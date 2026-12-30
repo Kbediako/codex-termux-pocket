@@ -461,6 +461,45 @@ impl TextLayout {
         })
     }
 
+    /// Find the nearest source at or before the line. One input line can produce
+    /// several logical rows, for example when a table is laid out as records.
+    pub(super) fn markdown_rows(&self, line_end: usize) -> std::ops::RangeInclusive<usize> {
+        let mut best = None;
+        let (mut first, mut last) = (0, 0);
+        for (offset, source) in self.logical_sources() {
+            let Some(copy) = &source.copy else { continue };
+            let body = copy.table.as_ref().and_then(|table| {
+                table
+                    .source_fragments()
+                    .filter_map(|(_, cell)| cell.copy.as_ref()?.document_start)
+                    .max()
+            });
+            // A record label and its value can share a row. For a jump to the
+            // header, use that first label without selecting the entire table.
+            let Some(start) = body
+                .filter(|&start| start < line_end)
+                .or(copy.document_start)
+            else {
+                continue;
+            };
+            if start >= line_end {
+                continue;
+            }
+            if best.is_none_or(|previous| start > previous) {
+                best = Some(start);
+                first = offset;
+            } else if best != Some(start)
+                || body.is_some_and(|pos| pos >= line_end)
+                // Narrow records interleave values from one source row with repeated labels.
+                || (offset != last + 1 && (body != best || body == copy.document_start))
+            {
+                continue;
+            }
+            last = offset + source.range.len();
+        }
+        self.row_for_offset(first)..=self.row_for_offset(last)
+    }
+
     pub(super) fn table_cell_at(
         &self,
         row: usize,
@@ -485,7 +524,14 @@ impl TextLayout {
             return None;
         };
         let byte = origin.range.start + offset - position;
-        let column = display_width(&origin.text[..byte]) + usize::from(trailing);
+        let column = if display_row.visual.is_some()
+            && let Some(width) = table.rtl_width
+        {
+            // In a mirrored grid, omitted cells occupy the visual left margin.
+            width.checked_sub(usize::from(column) - display_row.first_column + 1)?
+        } else {
+            display_width(&origin.text[..byte]) + usize::from(trailing)
+        };
         let cell = table.cell_at(byte + usize::from(trailing), column)?;
         Some(TableCellHit::new(
             table,
@@ -1183,7 +1229,7 @@ impl TextLayout {
                     continue;
                 }
                 let index = occurrences
-                    .entry(link.markdown_source)
+                    .entry(link.source.markdown_offset())
                     .or_insert(stops.len());
                 if let Some((ranges, previous_destination)) = stops.get_mut(*index)
                     && *previous_destination == destination
@@ -1195,7 +1241,7 @@ impl TextLayout {
                         previous.end = range.end;
                         continue;
                     }
-                    if link.markdown_source.is_some() {
+                    if link.source.markdown_offset().is_some() {
                         ranges.push(range);
                         continue;
                     }
@@ -1368,14 +1414,13 @@ fn layout_line(logical: &LogicalLine, text_start: usize, width: u16) -> Vec<Text
                 Alignment::Right => columns.saturating_sub(text_width),
             };
             let range = text_start + source.start..text_start + source.end;
-            let visual = logical.origin.bidi.as_ref().and_then(|levels| {
-                let start = logical.origin.range.start;
-                bidi::project(
-                    &wrapped,
-                    levels.get(start + source.start..start + source.end)?,
-                    columns,
-                )
-            });
+            let start = logical.origin.range.start;
+            let visual = bidi::project(
+                &wrapped,
+                &logical.origin,
+                start + source.start..start + source.end,
+                columns,
+            );
             TextRow {
                 markdown_reply: crate::style::ReplyColors::new(
                     &logical.origin,

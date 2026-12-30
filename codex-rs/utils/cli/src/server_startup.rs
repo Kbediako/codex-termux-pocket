@@ -8,9 +8,49 @@ use toml::Value;
 
 #[derive(clap::Args, Debug, Default, PartialEq)]
 pub struct ServerStartupOptions {
+    /// Select where this server stores primary Codex account credentials.
+    ///
+    /// Managed storage requirements take precedence, including for ephemeral storage.
+    /// In local development builds, auto uses file storage.
+    #[arg(long, value_name = "STORE", value_parser = credential_stores())]
+    auth_credentials_store: Option<String>,
+
+    /// Select a built-in or locally configured model provider at server startup.
+    ///
+    /// A provider required by managed policy takes precedence.
+    #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    model_provider: Option<String>,
+
+    /// Load the model catalog from a JSON file.
+    ///
+    /// Relative paths resolve from the server's launch directory.
+    /// Keep the file available while the server is running.
+    #[arg(long, value_name = "PATH", value_hint = clap::ValueHint::FilePath, value_parser = startup_path)]
+    model_catalog_file: Option<String>,
+
+    /// Select a login method, subject to managed login restrictions.
+    ///
+    /// This server ignores saved credentials that use a different method.
+    #[arg(long, value_name = "METHOD", value_parser = ["chatgpt", "api"])]
+    forced_login_method: Option<String>,
+
     /// Directory for this server's SQLite logs.
     #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath, value_parser = startup_path)]
     log_dir: Option<String>,
+}
+
+fn is_local_dev_build() -> bool {
+    env!("CARGO_PKG_VERSION") == "0.0.0"
+}
+
+// Core redirects keyring storage to a file in development builds. Only offer
+// an explicit keyring selection when the server can honor it.
+fn credential_stores() -> clap::builder::PossibleValuesParser {
+    if is_local_dev_build() {
+        clap::builder::PossibleValuesParser::new(["file", "auto", "ephemeral"])
+    } else {
+        clap::builder::PossibleValuesParser::new(["file", "keyring", "auto", "ephemeral"])
+    }
 }
 
 // Resolve once, before the server handles requests with different working directories.
@@ -32,11 +72,40 @@ impl ServerStartupOptions {
     }
 
     fn options(self) -> impl IntoIterator<Item = (&'static str, &'static str, Option<Value>)> {
-        [(
-            "log_dir",
-            "--log-dir <DIR>",
-            self.log_dir.map(Value::String),
-        )]
+        [
+            (
+                "log_dir",
+                "--log-dir <DIR>",
+                self.log_dir.map(Value::String),
+            ),
+            (
+                "forced_login_method",
+                "--forced-login-method <METHOD>",
+                self.forced_login_method.map(Value::String),
+            ),
+            (
+                "model_catalog_json",
+                "--model-catalog-file <PATH> to select a catalog from the launch directory. \
+                 For a trusted project's threads, set model_catalog_json in its .codex/config.toml \
+                 instead (paths are relative to .codex). By default, model/list uses the launch catalog",
+                self.model_catalog_file.map(Value::String),
+            ),
+            (
+                "model_provider",
+                "--model-provider <ID>",
+                self.model_provider.map(Value::String),
+            ),
+            (
+                "cli_auth_credentials_store",
+                if is_local_dev_build() {
+                    "--auth-credentials-store <STORE>. In this development build, \
+                     --auth-credentials-store file preserves the file fallback for keyring"
+                } else {
+                    "--auth-credentials-store <STORE>"
+                },
+                self.auth_credentials_store.map(Value::String),
+            ),
+        ]
     }
 
     /// Apply options after explicit config overrides and return migration messages
@@ -57,6 +126,8 @@ impl ServerStartupOptions {
         warnings
     }
 }
+
+const PATH_KEYS: [&str; 2] = ["log_dir", "model_catalog_json"];
 
 impl OverrideUsage {
     /// Group explicit overrides being migrated into one client-local launch notice.
@@ -81,8 +152,15 @@ impl OverrideUsage {
         if keys != ["model"] {
             hint.push_str(" Save defaults in config.toml.");
         }
-        if self.contains("log_dir") {
-            hint.push_str(" Use an absolute path for log_dir. Relative paths start in the folder containing config.toml.");
+        let paths = PATH_KEYS
+            .into_iter()
+            .filter(|key| self.contains(key))
+            .collect::<Vec<_>>()
+            .join(" and ");
+        if !paths.is_empty() {
+            hint.push_str(&format!(
+                " Use an absolute path for {paths}. Relative paths start in the folder containing config.toml."
+            ));
         }
         Some(hint)
     }
@@ -90,14 +168,22 @@ impl OverrideUsage {
     pub fn warn_about_server_options(&self) {
         for (key, _, _) in ServerStartupOptions::default().options() {
             if self.contains(key) {
-                let path_hint = if key == "log_dir" {
+                let path_hint = if PATH_KEYS.contains(&key) {
                     " Use an absolute path to keep the same location. Relative paths resolve from the directory containing config.toml."
                 } else {
                     ""
                 };
+                let config_hint = if key == "model_catalog_json" {
+                    "config.toml. A trusted project's catalog takes precedence over --profile NAME. \
+                     To override that catalog, keep using -c for now."
+                } else {
+                    "config.toml on the client or server that uses it. Restart a shared server \
+                     after changing its startup settings. For a separate local launch, use a \
+                     named profile (--profile NAME)."
+                };
                 let _ = writeln!(
                     std::io::stderr(),
-                    "Warning: -c/--config for {key} is deprecated. Set {key} in config.toml.{path_hint}"
+                    "Warning: -c/--config for {key} is deprecated. Set {key} in {config_hint}{path_hint}"
                 );
             }
         }

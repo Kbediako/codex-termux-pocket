@@ -141,7 +141,6 @@ impl ChatWidget {
             history_metadata.entry_count,
         );
         self.set_skills(/*skills*/ None);
-        self.set_cloud_account_skills(Vec::new());
         self.session_network_proxy = session.network_proxy.clone();
         let previous_thread_id = self.thread_id;
         // Initial thread setup can dismiss an account refresh before its model list arrives.
@@ -366,16 +365,22 @@ impl ChatWidget {
         // Emit notices after replacing or removing the placeholder header.
         if previous_thread_id != self.thread_id
             && !matches!(display, SessionConfiguredDisplay::SideConversation)
-            && self.daybreak_enabled_for_model(self.current_model())
         {
-            let notice = history_cell::new_info_event(
-                "Daybreak is on for new turns.".into(),
-                /*hint*/ None,
-            );
-            self.add_to_history(history_cell::SessionNoticeCell(notice));
+            if self.daybreak_enabled_for_model(self.current_model()) {
+                let notice = history_cell::new_info_event(
+                    "Daybreak is on for new turns.".into(),
+                    /*hint*/ None,
+                );
+                self.add_to_history(history_cell::SessionNoticeCell(notice));
+            } else {
+                self.notify_daybreak_change(/*was_paused*/ false);
+            }
         }
         self.transcript.committed_turn_response = None;
-        self.refresh_skills_for_current_cwd(/*force_reload*/ true);
+        // Local skill discovery depends on the cwd. Cloud replay can reuse the account catalog.
+        self.refresh_skills_for_current_cwd(
+            self.thread_params_mode != crate::ThreadParamsMode::Cloud,
+        );
         self.refresh_connector_mentions(/*force_refresh*/ false);
         let initial_user_message_pending = self.initial_user_message.is_some();
         self.submit_initial_user_message_if_pending();

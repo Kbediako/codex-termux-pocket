@@ -2,10 +2,15 @@
 //! Exercise local text reads through the embedded server and the sidebar renderer.
 
 use super::*;
+use crate::app_server_session::fs::PreviewUnavailable;
 use crate::app_server_session::fs::windows_preview::PreviewError;
 use crate::app_server_session::fs::windows_preview::WindowsPreview;
 use crate::legacy_core::config::ConfigBuilder;
+use crate::markdown_render::sidebar_file_link;
+use crate::sidebar_file::Action;
 use crate::sidebar_file::LocalFile;
+use crate::sidebar_file::transcript_action;
+use cap_fs_ext::MetadataExt;
 use pretty_assertions::assert_eq;
 use pretty_assertions::assert_ne;
 
@@ -26,30 +31,99 @@ async fn windows_text_preview_uses_the_workspace_and_existing_reader() -> Result
         .await?
         .session
         .thread_id;
+    server.disable_local_desktop = true;
     let fs = server.file_system();
     let (_tab, changes) = tokio::sync::watch::channel(());
     let preview = WindowsPreview::new(changes);
+    for name in ["report.html", "report.HTM"] {
+        let source = format!("{}<p>Résumé</p>", "<!-- row -->\n".repeat(11));
+        std::fs::write(cwd.join(name), &source)?;
+        let plain = sidebar_file_link(name).expect("HTML link");
+        let link = sidebar_file_link(&format!("{name}#L12")).expect("HTML source link");
+        assert_eq!(
+            transcript_action(&plain, /*image_preview*/ false),
+            Some(Action::OpenBrowser)
+        );
+        assert_eq!(transcript_action(&link, /*image_preview*/ false), None);
+        let original = AppServerPath::from_app_server(link.path);
+        let uri = fs.resolve_thread_file(thread, &original).await?;
+        let file = LocalFile::inspect(&uri).await.expect("local HTML");
+        assert_eq!(
+            file.actions()
+                .map(|(_, _, action)| action)
+                .collect::<Vec<_>>(),
+            vec![Action::Reveal]
+        );
+        let bytes = preview
+            .read(&server, thread, &original, &uri, Some(file))
+            .await?;
+        let mut doc = Document::new(
+            DocumentSource::File {
+                thread,
+                original_path: original,
+                cloud_root: None,
+            },
+            uri.clone(),
+            server.backend_id(),
+            PreviewTarget::File(link.location),
+            State::Loading(Instant::now(), /*position*/ None),
+            DocumentAccess::User,
+        );
+        doc.loaded(decode_document(bytes, &uri, link.location).await);
+        let State::Ready {
+            cells,
+            target: Some(DocumentTarget::Source(target)),
+            ..
+        } = &doc.state
+        else {
+            panic!("expected HTML source at line 12");
+        };
+        let text = cells[0].copy_source().expect("HTML source");
+        assert_eq!(
+            (target.first_line, &text[target.offset..]),
+            (12, "<p>Résumé</p>")
+        );
+    }
+
     let name = "résumé notes.txt";
     let path = cwd.join(name);
     std::fs::write(&path, "First line\r\nSecond line")?;
     let original = AppServerPath::from_app_server(name);
     let uri = fs.resolve_thread_file(thread, &original).await?;
     let file = LocalFile::inspect(&uri).await.expect("local text");
-    let bytes = preview
-        .read(&server, thread, &original, &uri, Some(file))
-        .await?;
     let mut doc = Document::new(
         DocumentSource::File {
             thread,
             original_path: original.clone(),
+            cloud_root: None,
         },
         uri.clone(),
         server.backend_id(),
-        /*location*/ None,
-        State::Loading(Instant::now()),
+        crate::markdown_render::PreviewTarget::Unknown,
+        State::Loading(Instant::now(), /*position*/ None),
         DocumentAccess::User,
     );
-    doc.loaded(decode_document(bytes, &uri, /*location*/ None).await);
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let busy = server
+        .folder_reads
+        .clone()
+        .try_acquire_many_owned(server.folder_reads.available_permits() as u32)?;
+    let sender = AppEventSender::new(tx);
+    let subscribe = |doc: &mut Document| {
+        doc.subscribe(uuid::Uuid::new_v4(), thread, &server, sender.clone());
+    };
+    let mut next = async || {
+        let Some(AppEvent::SidebarDocumentLoaded {
+            local_file, result, ..
+        }) = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv()).await?
+        else {
+            panic!("expected a preview update")
+        };
+        assert_eq!(local_file, None);
+        result
+    };
+    subscribe(&mut doc);
+    doc.loaded(next().await);
     let State::Ready { cells, .. } = &doc.state else {
         panic!("expected text preview");
     };
@@ -58,6 +132,53 @@ async fn windows_text_preview_uses_the_workspace_and_existing_reader() -> Result
     First line
     Second line
     ");
+    // A file picked from a listing must wait for the parent check and then recover
+    // without a tab switch or a file edit.
+    let meta = LocalFile::pin_directory(&cwd).unwrap().0.dir_metadata()?;
+    doc.row_parent = Some(Arc::new((meta.dev(), meta.ino())));
+    doc.target = PreviewTarget::File(None);
+    subscribe(&mut doc);
+    let error = next().await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<PreviewUnavailable>(),
+        Some(PreviewUnavailable::Busy)
+    ));
+    drop(busy);
+    assert!(matches!(next().await?, DocumentContent::Text(_)));
+    drop(doc);
+
+    for name in ["docs/", "reports,2026"] {
+        let folder = cwd.join(name.trim_end_matches('/'));
+        std::fs::create_dir(&folder)?;
+        std::fs::write(folder.join("notes.txt"), "notes")?;
+        let link = sidebar_file_link(name).expect("folder link");
+        let mut doc = Document::new(
+            DocumentSource::File {
+                thread,
+                original_path: AppServerPath::from_app_server(name),
+                cloud_root: None,
+            },
+            PathUri::from_host_native_path(&folder)?,
+            server.backend_id(),
+            link.target(),
+            State::Loading(Instant::now(), /*position*/ None),
+            DocumentAccess::User,
+        );
+        subscribe(&mut doc);
+        let DocumentContent::Directory(identity, entries) = next().await? else {
+            panic!("expected folder")
+        };
+        assert_eq!(entries, vec![(true, "notes.txt".to_owned())]);
+        let inspected = LocalFile::folder(identity);
+        let canceled = std::cell::Cell::new(false);
+        let result = inspected.perform(Action::Reveal, &doc.path, || {
+            canceled.set(true);
+            true
+        });
+        assert!(result.is_err());
+        // Only the unambiguous name reaches the final Explorer handoff.
+        assert_eq!(canceled.get(), name == "docs/");
+    }
 
     std::fs::write(&path, "Edited")?;
     let edited = LocalFile::inspect(&uri).await;
@@ -161,8 +282,8 @@ async fn windows_tabs_preserve_the_spelling_of_each_file() -> Result<()> {
             &server,
             thread,
             AppServerPath::from_app_server(name),
-            path,
-            /*location*/ None,
+            path.into(),
+            crate::markdown_render::PreviewTarget::Unknown,
             DocumentOrigin::User { focus: true },
         )
         .expect("file tab")

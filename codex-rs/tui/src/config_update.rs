@@ -6,11 +6,13 @@
 
 use codex_app_server_client::AppServerRequestHandle;
 use codex_app_server_client::TypedRequestError;
+use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ConfigBatchWriteParams;
 use codex_app_server_protocol::ConfigEdit;
 use codex_app_server_protocol::ConfigReadParams;
 use codex_app_server_protocol::ConfigReadResponse;
+use codex_app_server_protocol::ConfigRequirementsReadResponse;
 use codex_app_server_protocol::ConfigWriteResponse;
 use codex_app_server_protocol::EnvironmentInfoParams;
 use codex_app_server_protocol::EnvironmentInfoResponse;
@@ -144,6 +146,14 @@ pub(crate) async fn write_config_batch(
     request_handle: AppServerRequestHandle,
     edits: Vec<ConfigEdit>,
 ) -> Result<ConfigWriteResponse> {
+    write_config_batch_at_version(request_handle, edits, /*expected_version*/ None).await
+}
+
+pub(crate) async fn write_config_batch_at_version(
+    request_handle: AppServerRequestHandle,
+    edits: Vec<ConfigEdit>,
+    expected_version: Option<String>,
+) -> Result<ConfigWriteResponse> {
     let request_id = RequestId::String(format!("tui-config-write-{}", Uuid::new_v4()));
     request_handle
         .request_typed(ClientRequest::ConfigBatchWrite {
@@ -151,7 +161,7 @@ pub(crate) async fn write_config_batch(
             params: ConfigBatchWriteParams {
                 edits,
                 file_path: None,
-                expected_version: None,
+                expected_version,
                 reload_user_config: true,
             },
         })
@@ -176,6 +186,7 @@ pub(crate) async fn read_effective_config(
             request_id,
             params: ConfigReadParams {
                 include_layers: false,
+                exclude_origins: None,
                 cwd: Some(cwd),
             },
         })
@@ -192,6 +203,27 @@ pub(crate) async fn read_mcp_servers(
         Some(JsonValue::Object(servers)) => servers,
         _ => serde_json::Map::new(),
     })
+}
+
+/// Leave implicit approval defaults to the server if a preference conflicts with
+/// managed requirements or we cannot read them.
+pub(crate) async fn allowed_approval_policy_override(
+    handle: &AppServerRequestHandle,
+    preferred: Option<AskForApproval>,
+) -> Option<AskForApproval> {
+    let policy = preferred?;
+    let response: ConfigRequirementsReadResponse = handle
+        .request_typed(ClientRequest::ConfigRequirementsRead {
+            request_id: RequestId::String(format!("tui-approval-requirements-{}", Uuid::new_v4())),
+            params: None,
+        })
+        .await
+        .ok()?;
+    response
+        .requirements
+        .and_then(|r| r.allowed_approval_policies)
+        .is_none_or(|allowed| allowed.contains(&policy))
+        .then_some(policy)
 }
 
 // PathUri equality folds case even on case-sensitive Windows volumes.
@@ -255,6 +287,7 @@ pub(crate) async fn read_remote_project_trust(
             request_id,
             params: ConfigReadParams {
                 include_layers: true,
+                exclude_origins: None,
                 cwd: Some(cwd.clone()),
             },
         })
@@ -493,7 +526,7 @@ pub(crate) async fn read_effective_config_with_layers(
 
 pub(crate) async fn read_effective_config_with_optional_layers(
     request_handle: &AppServerRequestHandle,
-    cwd: String,
+    cwd: impl Into<Option<String>>,
     include_layers: bool,
 ) -> Result<EffectiveConfig> {
     request_handle
@@ -501,7 +534,8 @@ pub(crate) async fn read_effective_config_with_optional_layers(
             request_id: RequestId::String(format!("tui-config-read-{}", Uuid::new_v4())),
             params: ConfigReadParams {
                 include_layers,
-                cwd: Some(cwd),
+                exclude_origins: None,
+                cwd: cwd.into(),
             },
         })
         .await

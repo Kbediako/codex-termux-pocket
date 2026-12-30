@@ -105,10 +105,7 @@ impl CoreToolRuntime for ExtensionToolAdapter {
         arguments
             .into_iter()
             .map(|(field, id)| {
-                let env = invocation
-                    .step_context
-                    .environments
-                    .resolve_env(id.as_deref())?;
+                let env = invocation.step_context.resolve_env(id.as_deref())?;
                 Ok((field, Arc::new(env.clone())))
             })
             .collect::<Result<_, _>>()
@@ -615,11 +612,13 @@ mod tests {
             status: "in_progress".to_string(),
             revised_prompt: None,
             image: GeneratedImageRef::Inline {
-                result: String::new(),
+                result: Arc::default(),
             },
             transparent_background: None,
             failure: None,
             saved_path: None,
+            saved_path_display: None,
+            saved_path_uri: None,
             input_images: Vec::new(),
             imagegen_request_id: None,
             generation_id: None,
@@ -630,11 +629,13 @@ mod tests {
             status: "completed".to_string(),
             revised_prompt: Some("A tiny blue square".to_string()),
             image: GeneratedImageRef::Inline {
-                result: "cG5n".to_string(),
+                result: Arc::from("cG5n"),
             },
             transparent_background: Some(true),
             failure: None,
-            saved_path: Some(expected_path.clone()),
+            saved_path: Some(expected_path.clone().into()),
+            saved_path_display: None,
+            saved_path_uri: None,
             input_images: Vec::new(),
             imagegen_request_id: None,
             generation_id: None,
@@ -659,11 +660,12 @@ mod tests {
                     status: "completed".to_string(),
                     revised_prompt: Some("A tiny blue square".to_string()),
                     image: GeneratedImageRef::Inline {
-                        result: "cG5n".to_string(),
+                        result: Arc::from("cG5n"),
                     },
                     transparent_background: Some(true),
                     failure: None,
-                    saved_path: Some(expected_path.clone()),
+                    saved_path: Some(expected_path.clone().into()),
+                    saved_path_uri: None,
                     input_images: Vec::new(),
                     generation_id: None,
                     image_metadata: Default::default(),

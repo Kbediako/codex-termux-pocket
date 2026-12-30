@@ -13,7 +13,7 @@ use crate::hook_runtime::run_pre_tool_use_hooks;
 use crate::memory_usage::emit_metric_for_tool_read;
 use crate::memory_usage::shell_script_for_invocation;
 use crate::session::session::Session;
-use crate::session::turn_context::TurnContext;
+use crate::session::step_context::StepContext;
 use crate::tools::context::AbortedToolOutput;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolCallSource;
@@ -131,6 +131,11 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         None
     }
 
+    /// Original model declaration size, only for tools from portable plugins.
+    fn agent_plugin_spec_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// Returns the MCP tool advertised by this runtime.
     fn mcp_tool_info(&self) -> Option<&codex_mcp::ToolInfo> {
         None
@@ -225,7 +230,7 @@ pub(super) fn with_updated_function_input(
                 preserve_hook_selector(
                     &mut updated_input,
                     field,
-                    serde_json::json!(environment.selection.environment_id),
+                    serde_json::json!(invocation.step_context.environment_name(environment)?),
                 )?;
             }
         }
@@ -307,7 +312,7 @@ fn preserve_hook_selector(
 /// derived from partial tool input.
 pub(crate) trait ToolArgumentDiffConsumer: Send {
     /// Consume the next argument diff for a tool call.
-    fn consume_diff(&mut self, turn: &TurnContext, call_id: String, diff: &str)
+    fn consume_diff(&mut self, step: &StepContext, call_id: String, diff: &str)
     -> Option<EventMsg>;
 
     /// Finish consuming argument diffs before the tool call completes.

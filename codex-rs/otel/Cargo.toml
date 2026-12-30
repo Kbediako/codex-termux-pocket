@@ -26,7 +26,7 @@ codex-http-headers-helper = { workspace = true }
 codex-api = { workspace = true }
 codex-model-provider-info = { workspace = true }
 codex-protocol = { workspace = true }
-eventsource-stream = { workspace = true }
+eventsource-stream2 = { workspace = true }
 gethostname = { workspace = true }
 opentelemetry = { workspace = true, features = ["logs", "metrics", "trace"] }
 opentelemetry-appender-tracing = { workspace = true }

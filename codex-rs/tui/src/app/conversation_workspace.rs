@@ -17,6 +17,7 @@ use crate::chatwidget::ChatWidget;
 use crate::key_hint::KeyBinding;
 use crate::key_hint::KeyBindingListExt;
 use crate::render::renderable::Renderable;
+use crate::text_selection::BaseCommandCopy;
 use crate::tui::Tui;
 use std::time::Instant;
 
@@ -30,6 +31,16 @@ use ratatui::layout::Constraint;
 use ratatui::layout::Layout;
 use ratatui::layout::Rect;
 use uuid::Uuid;
+
+/// Navigation updates the dock immediately. Only these transitions need the app driver.
+#[must_use]
+enum WorkspaceAction {
+    Handled,
+    ToggleVoice(KeyEvent),
+    FocusMain(KeyBinding),
+    HideSidebars(KeyEvent),
+    Close,
+}
 
 pub(super) fn dispatch_docked_key(
     view: &mut AgentsOverviewView,
@@ -175,8 +186,9 @@ impl App {
         view.dock_focused = Some(false);
         view.hint_focus = crate::footer_hint::HintFocus::Inactive;
         view.dock_motion = Some((self.command_center_motion(), tui.frame_requester()));
-        view.starting_task = Some(StartingTask {
-            name: name.unwrap_or_default().to_owned(),
+        let name = name.filter(|name| !name.trim().is_empty());
+        view.starting_task = name.map(|name| StartingTask {
+            name: name.to_owned(),
             started_at: Instant::now(),
             cwd: self.chat_widget.config_ref().cwd.to_path_buf(),
         });
@@ -205,8 +217,36 @@ impl App {
         .then(|| Rect::new(center.right(), center.y, GUTTER_WIDTH, center.height))
     }
 
-    pub(super) fn workspace_center_owns_input(&self) -> bool {
+    pub(super) fn main_screen(&self) -> Option<super::MainScreen> {
+        if let Some(screen) = self.chat_widget.main_screen() {
+            return Some(screen);
+        }
+        let workspace = &self.agents_overview.workspace;
+        workspace
+            .view
+            .as_ref()
+            .filter(|_| self.workspace_center_focused())?
+            .main_screen()
+    }
+
+    pub(super) fn finish_main_screen(&mut self) {
+        // The standalone center can complete a selection underneath a prompt.
+        if !self.agents_overview.workspace.is_open() && self.agents_overview_present() {
+            if let Ok(mut state) = self.agents_overview.view_state.lock() {
+                state.completion = Some(crate::bottom_pane::ViewCompletion::Accepted);
+            }
+            self.chat_widget.pre_draw_tick();
+        } else {
+            self.chat_widget.dismiss_main_screen();
+        }
+    }
+
+    fn workspace_center_focused(&self) -> bool {
         self.agents_overview.workspace.focus == Some(Pane::Center)
+    }
+
+    pub(super) fn workspace_center_owns_input(&self) -> bool {
+        self.workspace_center_focused()
             && self.overlay.is_none()
             && !self.chat_widget.has_active_view()
     }
@@ -282,16 +322,72 @@ impl App {
         self.leave_reconnect_overview();
     }
 
+    #[cfg(test)]
     pub(super) async fn handle_workspace_key(
         &mut self,
         tui: &mut Tui,
         app_server: &mut AppServerSession,
-        mut key: KeyEvent,
+        key: KeyEvent,
+    ) {
+        self.handle_workspace_key_with_copy(tui, app_server, key, BaseCommandCopy::Allowed)
+            .await;
+    }
+
+    pub(super) async fn handle_workspace_key_with_copy(
+        &mut self,
+        tui: &mut Tui,
+        app_server: &mut AppServerSession,
+        key: KeyEvent,
+        base_command_copy: BaseCommandCopy,
     ) {
         if self.cancel_dot_open(tui, app_server, &key).await {
             tui.frame_requester().schedule_frame();
             return;
         }
+        let mut action = self.dispatch_workspace_key(tui, key, base_command_copy);
+        loop {
+            match action {
+                WorkspaceAction::Handled => return,
+                WorkspaceAction::ToggleVoice(key) => self.toggle_voice_from_key(tui, key).await,
+                WorkspaceAction::FocusMain(activation) => {
+                    if let Err(err) = self.focus_main_composer(tui, app_server).await {
+                        self.chat_widget.add_error_message(err.to_string());
+                        return;
+                    }
+                    self.return_to_workspace_composer(tui, activation);
+                }
+                WorkspaceAction::HideSidebars(key) => {
+                    if Box::pin(self.handle_side_focus_key(tui, app_server, key)).await {
+                        return;
+                    }
+                    action = self.dispatch_workspace_view_key(tui, key);
+                    continue;
+                }
+                WorkspaceAction::Close => {
+                    self.close_command_center(tui, app_server).await;
+                    tui.frame_requester().schedule_frame();
+                }
+            }
+            return;
+        }
+    }
+
+    fn return_to_workspace_composer(&mut self, tui: &mut Tui, activation: KeyBinding) {
+        self.focus_workspace_composer(tui);
+        self.chat_widget.suppress_current_view_key_until_release(
+            activation,
+            Instant::now(),
+            ActivationKeySuppression::ViewTransition,
+        );
+        tui.frame_requester().schedule_frame();
+    }
+
+    fn dispatch_workspace_key(
+        &mut self,
+        tui: &mut Tui,
+        mut key: KeyEvent,
+        base_command_copy: BaseCommandCopy,
+    ) -> WorkspaceAction {
         // A dock can stay mounted while the composer switches Vim mode.
         if self.agents_overview.view().vim_enabled != self.chat_widget.composer_is_vim_enabled() {
             self.repaint_agents_overview();
@@ -302,11 +398,14 @@ impl App {
             view.handle_key_event(KeyCode::Esc.into());
             key.modifiers.remove(KeyModifiers::ALT);
         }
-        let Some(key) = self.route_key_chord_event(tui, key) else {
-            return;
+        let Some(key) = self.route_key_chord_event_with_copy(tui, key, base_command_copy) else {
+            return WorkspaceAction::Handled;
         };
-        if self.handle_voice_toggle_key(tui, key).await {
-            return;
+        if self.request_view_navigation(tui, key, base_command_copy) {
+            return WorkspaceAction::Handled;
+        }
+        if self.voice_toggle_pressed(key) {
+            return WorkspaceAction::ToggleVoice(key);
         }
         if self
             .agents_overview
@@ -331,35 +430,30 @@ impl App {
                         .routed_key_activation
                         .take()
                         .unwrap_or_else(|| KeyBinding::from_event(key));
-                    if main && let Err(err) = self.focus_main_composer(tui, app_server).await {
-                        self.chat_widget.add_error_message(err.to_string());
-                        return;
+                    if main {
+                        return WorkspaceAction::FocusMain(activation);
                     }
-                    self.focus_workspace_composer(tui);
-                    self.chat_widget.suppress_current_view_key_until_release(
-                        activation,
-                        Instant::now(),
-                        ActivationKeySuppression::ViewTransition,
-                    );
-                    tui.frame_requester().schedule_frame();
+                    self.return_to_workspace_composer(tui, activation);
                 }
-                return;
+                return WorkspaceAction::Handled;
             }
             if bindings.open_agents.is_pressed(key) || bindings.focus_pane_left.is_pressed(key) {
-                return;
+                return WorkspaceAction::Handled;
             }
-            if bindings.hide_all_sidebars.is_pressed(key)
-                && Box::pin(self.handle_side_focus_key(tui, app_server, key)).await
-            {
-                return;
+            if bindings.hide_all_sidebars.is_pressed(key) {
+                return WorkspaceAction::HideSidebars(key);
             }
         }
+        self.dispatch_workspace_view_key(tui, key)
+    }
+
+    fn dispatch_workspace_view_key(&mut self, tui: &mut Tui, key: KeyEvent) -> WorkspaceAction {
         let Some(view) = &mut self.agents_overview.workspace.view else {
-            return;
+            return WorkspaceAction::Handled;
         };
         if !view.owns_nested_input() && self.keymap.app.select_transcript.is_pressed(key) {
             if !view.can_return_to_chat {
-                return;
+                return WorkspaceAction::Handled;
             }
             self.focus_workspace_composer(tui);
             self.begin_transcript_selection();
@@ -389,10 +483,11 @@ impl App {
                 dispatch_docked_key(view, &mut thread_view.chat_widget, key, activation);
             }
             if view.is_complete() {
-                self.close_command_center(tui, app_server).await;
+                return WorkspaceAction::Close;
             }
         }
         tui.frame_requester().schedule_frame();
+        WorkspaceAction::Handled
     }
 
     pub(super) fn handle_workspace_mouse(&mut self, tui: &mut Tui, mouse: MouseEvent) -> bool {
@@ -460,6 +555,12 @@ impl App {
         frames: &crate::tui::FrameRequester,
         hint_focus: crate::footer_hint::HintFocus,
     ) {
+        if let Some(id) = self.current_displayed_thread_id() {
+            let has_draft = self.has_overview_draft();
+            if self.threads.overview.update_draft(id, has_draft) {
+                self.repaint_agents_overview();
+            }
+        }
         let center_focused = self.workspace_center_owns_input();
         frame
             .image_placements

@@ -2762,6 +2762,7 @@ async fn assert_catalog_model_switch(max_context_tokens: Option<usize>) -> Resul
             tls: None,
         },
         runtime_metrics: true,
+        resource_attributes: Default::default(),
         span_attributes: Default::default(),
         tracestate: Default::default(),
     })
@@ -3292,7 +3293,10 @@ async fn production_turn_reads_host_skill_by_name(
                 catalog.contains("### Available plugins and skills"),
                 "{catalog}"
             );
-            assert!(catalog.contains("[skills.read host-demo]"), "{catalog}");
+            assert_eq!(
+                skill_lines(catalog, "host"),
+                vec!["- host-demo - Demo skill.", "- host-other - Other skill."]
+            );
         } else {
             assert_eq!(
                 skill_lines(catalog, "host"),

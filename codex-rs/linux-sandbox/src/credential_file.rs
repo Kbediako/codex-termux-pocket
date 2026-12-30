@@ -5,9 +5,10 @@
 use crate::bwrap::BwrapArgs;
 use crate::mounts::Op;
 use crate::mounts::Source;
-use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::ReadDenyMatcher;
+use codex_sandboxing::linux::credential_files::path_allowed;
+use codex_sandboxing::linux::credential_files::valid_source;
 use rustix::fs::Mode;
 use rustix::fs::OFlags;
 use rustix::fs::SealFlags;
@@ -82,27 +83,16 @@ impl Projection {
             let received = unsafe { File::from_raw_fd(masked_fd) };
             let opened = source.metadata()?;
             let current = fs::symlink_metadata(&path)?;
-            if !opened.is_file()
-                || opened.nlink() != 1
+            if !valid_source(&opened)
                 || !current.is_file()
                 || (opened.dev(), opened.ino()) != (current.dev(), current.ino())
-                || path.canonicalize()?.as_os_str() != path.as_os_str()
-                || path.starts_with("/proc")
-                || path.starts_with("/dev")
-                || denied
-                    .as_ref()
-                    .is_some_and(|matcher| matcher.is_local_path_read_denied(&path))
-                || policy.resolve_access_for_local_path_with_cwd(&path, cwd)
-                    != FileSystemAccessMode::Read
-                || path
-                    .ancestors()
-                    .any(|ancestor| policy.can_write_local_path_with_cwd(ancestor, cwd))
+                || !path_allowed(&path, policy, cwd, denied.as_ref())?
             {
                 return Err(refuse(
                     "credential requires a canonical, singly linked file with read-only ancestors",
                 ));
             }
-            if crate::daemon_mounts::credential_file_mount_paths(&source, &path)?.len() != 1 {
+            if !crate::daemon_mounts::has_single_mount_path(&source, &path)? {
                 return Err(refuse("credential file has an alternate host mount"));
             }
             identities.insert((opened.dev(), opened.ino()));
@@ -167,11 +157,13 @@ impl Projection {
                 | Op::Proc
                 | Op::FileMask
                 | Op::EmptyFile
+                | Op::ReadOnlyBytes(_)
                 | Op::Data(..) => continue,
             };
             if let Source::Path(path) = source {
                 let flags = OFlags::PATH | OFlags::CLOEXEC;
-                *source = Source::Fd(rustix::fs::open(&*path, flags, Mode::empty())?.into());
+                *source =
+                    Source::Fd(File::from(rustix::fs::open(&*path, flags, Mode::empty())?).into());
             }
             let Source::Fd(file) = source else {
                 unreachable!()
@@ -255,7 +247,7 @@ impl Projection {
                         .map_err(|_| refuse("non-UTF-8 sibling symlink"))?;
                     tree.push(Op::Symlink(target.to_owned()).at(destination));
                 } else {
-                    tree.push(Op::Read(Source::Fd(file)).at(destination));
+                    tree.push(Op::Read(Source::Fd(file.into())).at(destination));
                 }
             }
         }

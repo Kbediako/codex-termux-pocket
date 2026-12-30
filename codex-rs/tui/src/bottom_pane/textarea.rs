@@ -80,6 +80,7 @@ use self::vim_commands::VimCommandState;
 use self::vim_commands::VimEditTarget;
 use self::vim_commands::VimInsertPosition;
 pub(crate) use self::vim_commands::VimPersistentState;
+pub(crate) use self::vim_counts::VimCounts;
 pub(crate) use editing::EditTarget;
 
 const WORD_SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
@@ -173,6 +174,8 @@ pub(crate) struct TextArea {
     vim_mode: VimMode,
     vim_pending: VimPending,
     vim_commands: VimCommandState,
+    // Vim saves an undo point even when `~` covers only uncased characters.
+    pub(super) keep_vim_undo_step: bool,
     vim_search: vim_search::VimSearch,
     vim_search_enabled: bool,
     pub(super) keymap: RuntimeKeymap,
@@ -251,6 +254,7 @@ impl TextArea {
             vim_mode: VimMode::Insert,
             vim_pending: VimPending::None,
             vim_commands: VimCommandState::default(),
+            keep_vim_undo_step: false,
             vim_search: vim_search::VimSearch::default(),
             vim_search_enabled: false,
             keymap,

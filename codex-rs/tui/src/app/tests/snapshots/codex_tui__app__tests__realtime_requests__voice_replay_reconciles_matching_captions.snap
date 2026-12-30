@@ -3,7 +3,7 @@ source: tui/src/app/tests/realtime_requests.rs
 expression: "normalize_voice_snapshot_directory(&rendered, &app.config.cwd)"
 ---
 
-  >_ OpenAI Codex (v0.0.0)
+  >_ OpenAI Codex (v0.181.0-alpha.34)
      /tmp/project
 
 › show <code> & tests

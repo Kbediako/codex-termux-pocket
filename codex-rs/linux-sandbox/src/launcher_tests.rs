@@ -88,7 +88,7 @@ fn translates_multiple_fd_mounts_for_legacy_system_bubblewrap() {
     use crate::mounts::Op;
     use crate::mounts::Source;
     use std::os::fd::AsRawFd;
-    let source = || Source::Fd(File::open("/").unwrap());
+    let source = || Source::Fd(File::open("/").unwrap().into());
     let args = vec![
         "bwrap".to_string(),
         "--die-with-parent".to_string(),
@@ -107,6 +107,7 @@ fn translates_multiple_fd_mounts_for_legacy_system_bubblewrap() {
         ],
         preserved_files: Vec::new(),
         synthetic_mount_targets: Vec::new(),
+        registry: None,
         proc_self_fd_access: crate::bwrap::ProcAccess::Fresh,
     }
     .render(/*native_fd_binds*/ false)
@@ -141,11 +142,11 @@ fn translates_multiple_fd_mounts_for_legacy_system_bubblewrap() {
 #[test]
 fn rejects_fd_mounts_without_the_trusted_inner_sandbox_stage() {
     let mut argv = vec![
-        "bwrap".to_string(),
-        "--".to_string(),
-        "/bin/true".to_string(),
-        "--".to_string(),
-        "--apply-seccomp-then-exec".to_string(),
+        "bwrap".into(),
+        "--".into(),
+        "/bin/true".into(),
+        "--".into(),
+        "--apply-seccomp-then-exec".into(),
     ];
 
     let verify = vec!["--verify-fd-mount".into(), "7:/tmp".into()];

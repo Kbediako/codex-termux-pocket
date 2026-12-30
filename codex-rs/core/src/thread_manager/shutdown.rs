@@ -4,7 +4,8 @@ use super::ThreadManager;
 use super::ThreadManagerState;
 use crate::CodexThread;
 use crate::agent::control::AgentTreeShutdownState;
-use crate::state::TaskKind;
+use crate::state::ActiveTurn;
+use crate::state::TurnKind;
 use codex_history::ResponseItemEnvelope;
 use codex_history::RolloutItem;
 use codex_protocol::ThreadId;
@@ -27,7 +28,9 @@ pub(crate) fn thread_store_error_kind(error: &ThreadStoreError) -> &'static str 
         ThreadStoreError::Unsupported { .. } => "thread_store_unsupported",
         ThreadStoreError::Retryable { .. } => "thread_store_retryable",
         ThreadStoreError::OutcomeUnknown { .. } => "thread_store_outcome_unknown",
-        ThreadStoreError::Internal { .. } => "thread_store_internal",
+        ThreadStoreError::HistoryCorrupt { .. } | ThreadStoreError::Internal { .. } => {
+            "thread_store_internal"
+        }
     }
 }
 
@@ -175,8 +178,8 @@ impl ThreadManager {
             let active = root.session.active_turn.lock().await;
             if active
                 .as_ref()
-                .and_then(|turn| turn.task.as_ref())
-                .is_some_and(|task| task.kind != TaskKind::Regular)
+                .and_then(ActiveTurn::running)
+                .is_some_and(|running| running.kind != TurnKind::Regular)
             {
                 return Ok(None);
             }

@@ -3,6 +3,32 @@
 use super::*;
 use crate::app::thread_views::ThreadView;
 use crate::app_event::CloudTaskFocus;
+use std::sync::PoisonError;
+
+type Reply = futures::future::BoxFuture<'static, Result<bool, TypedRequestError>>;
+
+/// The backend can grant write access while the reply receiver is alive.
+pub(super) struct Admission(Arc<std::sync::Mutex<Option<Reply>>>);
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+}
+
+pub(super) fn start(handle: CloudRequestHandle, id: ThreadId) -> (Admission, Reply) {
+    let request = async move { handle.select_visible_thread(id.to_string()).await };
+    let admission = Admission(Arc::new(std::sync::Mutex::new(Some(Box::pin(request)))));
+    let reply = Arc::clone(&admission.0);
+    // One poll of the local command and reply channels. Never hold the lock across a wait.
+    let response = std::future::poll_fn(move |cx| {
+        let mut guard = reply.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_mut()
+            .map_or(Poll::Ready(Ok(false)), |rpc| rpc.as_mut().poll(cx))
+    });
+    (admission, Box::pin(response))
+}
 
 impl App {
     pub(super) fn prompt_cloud_retry(&mut self, key: ThreadKey) {
@@ -31,8 +57,7 @@ impl App {
     pub(in crate::app) fn retry_cloud_task(&mut self, key: ThreadKey) {
         let selected = self.thread_views.current_key() == Some(key)
             && self.chat_widget.cloud_connection_pending();
-        let rows = &mut self.agents_overview.cloud_rows;
-        if selected && rows.check_access(key.backend_id).is_ok() {
+        if selected && self.check_cloud_access(key.backend_id).is_ok() {
             self.accept_cloud_row(key);
         }
     }
@@ -100,7 +125,7 @@ impl App {
             self.add_session_picker_error("The Cloud task is no longer available.".into());
             return Ok(());
         };
-        if let Err(reason) = self.agents_overview.cloud_rows.check_access(owner) {
+        if let Err(reason) = self.check_cloud_access(owner) {
             self.add_session_picker_error(reason.into());
             return Ok(());
         }
@@ -115,6 +140,7 @@ impl App {
                 let rows = &mut self.agents_overview.cloud_rows;
                 rows.rows.entry(key).or_default().preview = Some(reader);
             }
+            self.cancel_cloud_selection();
             self.cancel_cloud_inventory_refresh(server).await;
             let root = self.prepare_loaded_root(tui, server, key, &settings, /*picker*/ true);
             resident = root.await?;
@@ -131,7 +157,9 @@ impl App {
             || self.threads.thread_event_channels.contains_key(&id);
         let rows = &mut self.agents_overview.cloud_rows;
         if saved && !matches!(&rows.handle, Some(h) if Box::pin(verify(h)).await) {
+            rows.login_revoked.cancel();
             rows.reset();
+            self.cloud_account_access_lost(owner);
             self.add_session_picker_error("Check your Cloud sign-in and reopen Codex.".into());
             return Ok(());
         }
@@ -165,7 +193,7 @@ impl App {
             self.capture_root_for_navigation().await;
             self.capture_session_inputs().await;
             self.save_active_thread_state().await;
-            // The Cloud worker releases offscreen idle subscriptions on promotion.
+            // The Cloud worker releases idle subscriptions outside Command Center on promotion.
             self.retain_thread_subscriptions();
             server.task_search.cancel();
             self.reconnect.cloud_resume = None;
@@ -292,6 +320,7 @@ impl App {
             self.chat_widget.archive_cloud_connection();
             view.apply(self, id);
         } else {
+            self.cloud_account_access_lost(key.backend_id);
             // Don't offer unarchive against an unverified account.
             self.chat_widget.cloud_task_login = std::sync::Weak::new();
             self.chat_widget.fail_cloud_connection();

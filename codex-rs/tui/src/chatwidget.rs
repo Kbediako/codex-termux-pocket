@@ -22,10 +22,9 @@
 //! independently (`agent_turn_running` and `mcp_startup_status`) and synchronized via
 //! `update_task_running_state`.
 //!
-//! For preamble-capable models, assistant output may include commentary before
-//! the final answer. During streaming we hide the status row to avoid duplicate
-//! progress indicators; once commentary completes and stream queues drain, we
-//! re-show it so users still see turn-in-progress state between output bursts.
+//! The running turn owns the status row throughout live assistant text, including
+//! the final answer. Message boundaries and stream pacing do not signal completion.
+//! Proposed plans still temporarily replace the row and use the footer for Esc.
 //!
 //! Slash-command parsing lives in the bottom-pane composer, but slash-command acceptance lives
 //! here. That split lets the composer stage a recall entry before clearing input while this module
@@ -44,7 +43,6 @@ use std::time::Instant;
 use crate::app::app_server_requests::ResolvedAppServerRequest;
 use crate::app_command::AppCommand;
 use crate::app_event::HistoryLookupResponse;
-use crate::app_server_approval_conversions::file_update_changes_to_display;
 use crate::approval_events::ApplyPatchApprovalRequestEvent;
 use crate::approval_events::ExecApprovalRequestEvent;
 use crate::backend_id::BackendId;
@@ -54,7 +52,6 @@ use crate::bottom_pane::StatusSurfacePreviewData;
 use crate::bottom_pane::StatusSurfacePreviewItem;
 use crate::bottom_pane::TerminalTitleItem;
 use crate::bottom_pane::UserInputRequest;
-use crate::diff_model::FileChange;
 use crate::git_action_directives::parse_assistant_markdown;
 use crate::legacy_core::config::Config;
 use crate::legacy_core::config::PermissionProfileSnapshot;
@@ -92,6 +89,7 @@ use codex_app_server_protocol::CommandExecutionSource as ExecCommandSource;
 use codex_app_server_protocol::CreditsSnapshot;
 use codex_app_server_protocol::ErrorNotification;
 use codex_app_server_protocol::FileChangeRequestApprovalParams;
+use codex_app_server_protocol::FileUpdateChange;
 use codex_app_server_protocol::GuardianApprovalReviewAction;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ItemStartedNotification;
@@ -224,17 +222,17 @@ use crate::bottom_pane::SelectionViewParams;
 use crate::bottom_pane::custom_prompt_view::CustomPromptView;
 use crate::bottom_pane::popup_consts::standard_popup_hint_line;
 use crate::collaboration_modes;
-use crate::diff_render::display_path_for;
+use crate::diff_render::compact_change_label;
 use crate::exec_cell::ExecCell;
 use crate::exec_cell::new_active_exec_command;
 use crate::exec_command::split_command_string;
 use crate::exec_command::strip_bash_lc_and_escape;
 use crate::history_cell;
+use crate::history_cell::ActiveMcpCalls;
 use crate::history_cell::HistoryCell;
 use crate::history_cell::HistoryRenderMode;
 use crate::history_cell::HookCell;
 use crate::history_cell::McpInvocation;
-use crate::history_cell::McpToolCallCell;
 use crate::history_cell::PlainHistoryCell;
 use crate::history_cell::WebSearchCell;
 use crate::key_hint;
@@ -324,6 +322,7 @@ use self::skills::find_skill_mentions_with_tool_mentions;
 use self::skills::is_app_mentionable;
 mod plugin_catalog;
 mod plugins;
+pub(crate) use self::plugins::PluginChoice;
 use self::plugins::PluginInstallAuthFlowState;
 use self::plugins::PluginListFetchState;
 use self::plugins::PluginsCacheState;
@@ -345,6 +344,7 @@ pub(crate) use self::permissions_menu::auto_review_available;
 pub(crate) use self::permissions_menu::cyber_model_approval_reviewer;
 mod backend_banners;
 mod compaction;
+mod gateway_organization_notice;
 mod luna_reserve_model;
 mod luna_reserve_return;
 mod security_setup;
@@ -459,6 +459,7 @@ use self::user_messages::remap_placeholders_for_message;
 use self::user_messages::user_message_display_for_history;
 use self::user_messages::user_message_for_restore;
 use self::user_messages::user_message_preview_text;
+pub(crate) use working_directory::background_terminal_message;
 mod warnings;
 #[path = "recap/mod.rs"]
 pub(crate) mod year_recap;
@@ -541,6 +542,8 @@ pub(crate) type CloudIdleCheck = (
 
 pub(crate) enum PendingCloudStatus {
     AwaitingTurn,
+    /// An automatic history read failed. A manual reopen may need to check for a missed completion.
+    RecoveryFailed,
     CheckingIdle(String, tokio_util::task::AbortOnDropHandle<CloudIdleCheck>),
 }
 
@@ -561,7 +564,7 @@ pub(crate) struct ChatWidget {
     pub(crate) model_welcome: Option<crate::app::ModelWelcome>,
     pub(crate) empty_state_animation:
         std::cell::RefCell<crate::empty_state_animation::EmptyStateAnimation>,
-    /// Saved thread preference. A model that requires Daybreak overrides this for its turns.
+    /// Saved thread preference. The selected model can require or temporarily pause Daybreak.
     pub(crate) daybreak_enabled: bool,
     app_event_tx: AppEventSender,
     codex_op_target: CodexOpTarget,
@@ -707,9 +710,9 @@ pub(crate) struct ChatWidget {
     pub(crate) plugin_account_generation: ConnectorScopeGeneration,
     /// Overlapping catalog requests from other resident editors have independent lifetimes.
     pub(crate) pending_plugin_mentions_refresh: Option<uuid::Uuid>,
-    pub(crate) pending_cloud_skills_refresh: Option<uuid::Uuid>,
     plugins_cache: PluginsCacheState,
     plugins_fetch_state: PluginListFetchState,
+    pending_plugin_choices: Vec<std::sync::Weak<PluginChoice>>,
     plugin_remote_sections_loading: bool,
     plugin_remote_sections_loaded: bool,
     plugin_remote_section_errors: Vec<crate::app_event::PluginRemoteSectionError>,
@@ -792,6 +795,7 @@ pub(crate) struct ChatWidget {
     chat_keymap: ChatKeymap,
     /// Whether a second host is listening, independent of whether the current draft can switch.
     pub(crate) has_alternate_backend: bool,
+    pub(crate) has_local_app_server: bool,
     new_backend_label: Option<String>,
     cloud_environment_name: Option<String>,
     /// Whether the preset submenu owns the next key.
@@ -1006,7 +1010,7 @@ fn patch_approval_request_from_params(
     ApplyPatchApprovalRequestEvent {
         call_id: params.item_id,
         turn_id: params.turn_id,
-        changes: HashMap::new(),
+        changes: Vec::new(),
         reason: params.reason,
         grant_root: params.grant_root,
     }
@@ -1056,7 +1060,11 @@ impl ChatWidget {
         }
     }
 
-    pub(crate) fn open_feedback(&mut self, mode: crate::ThreadParamsMode) {
+    pub(crate) fn open_feedback(
+        &mut self,
+        mode: crate::ThreadParamsMode,
+        share: Option<crate::app_event::FeedbackShareTarget>,
+    ) {
         use crate::ThreadParamsMode;
         let unavailable = match mode {
             ThreadParamsMode::Remote | ThreadParamsMode::Cloud if !self.config.feedback_enabled => {
@@ -1066,9 +1074,8 @@ impl ChatWidget {
                 "Open a Cloud thread to send feedback."
             }
             _ => {
-                return self.show_selection_view(crate::bottom_pane::feedback_selection_params(
-                    self.app_event_tx.clone(),
-                ));
+                return self
+                    .show_selection_view(crate::bottom_pane::feedback_selection_params(share));
             }
         };
         self.add_info_message(unavailable.to_string(), /*hint*/ None);
@@ -1078,10 +1085,11 @@ impl ChatWidget {
         &mut self,
         category: crate::app_event::FeedbackCategory,
         consent: crate::app_event::FeedbackConsent,
+        share: Option<crate::app_event::FeedbackShareTarget>,
         feedback_audience: crate::bottom_pane::FeedbackAudience,
         can_save: bool,
     ) {
-        let view = crate::bottom_pane::FeedbackNoteView::new(
+        let mut view = crate::bottom_pane::FeedbackNoteView::new(
             category,
             self.turn_lifecycle.last_turn_id.clone(),
             self.app_event_tx.clone(),
@@ -1089,6 +1097,7 @@ impl ChatWidget {
             self.config.feedback_enabled.then_some(feedback_audience),
             can_save,
         );
+        view.share = share;
         self.bottom_pane.show_view(Box::new(view));
         self.request_redraw();
     }
@@ -1109,6 +1118,7 @@ impl ChatWidget {
         let request_thread_id = match request {
             ResolvedAppServerRequest::ExecApproval { thread_id, .. }
             | ResolvedAppServerRequest::FileChangeApproval { thread_id, .. }
+            | ResolvedAppServerRequest::AppSignIn { thread_id, .. }
             | ResolvedAppServerRequest::PermissionsApproval { thread_id, .. } => {
                 Some(thread_id.as_str())
             }
@@ -1131,6 +1141,7 @@ impl ChatWidget {
 
     pub(crate) fn open_feedback_consent(
         &mut self,
+        share: Option<crate::app_event::FeedbackShareTarget>,
         category: crate::app_event::FeedbackCategory,
         mode: crate::ThreadParamsMode,
     ) {
@@ -1146,7 +1157,7 @@ impl ChatWidget {
                 );
                 self.show_bottom_pane_view(Box::new(view));
             } else {
-                self.open_feedback(mode);
+                self.open_feedback(mode, /*share*/ None);
             }
             return;
         }
@@ -1160,7 +1171,7 @@ impl ChatWidget {
         #[cfg(not(target_os = "windows"))]
         let include_windows_sandbox_log = false;
         let params = crate::bottom_pane::feedback_consent_params(
-            self.app_event_tx.clone(),
+            share,
             category,
             self.current_rollout_path.clone(),
             self.thread_id
@@ -1299,6 +1310,10 @@ impl ChatWidget {
         self.schedule_hook_timer_if_needed();
         self.tick_rate_limit_recovery_prompt(Instant::now());
         self.bottom_pane.pre_draw_tick();
+        // A settings save can close its picker between keypresses.
+        if self.input_queue.wait_for_picker && !self.has_active_modal() {
+            self.maybe_send_next_queued_input();
+        }
         self.flush_realtime_transcript_history();
         self.refresh_realtime_microphone_level();
         self.tick_ambient_pet();
@@ -1338,6 +1353,7 @@ impl ChatWidget {
             cell.as_any()
                 .downcast_ref::<ExecCell>()
                 .is_some_and(|cell| !cell.is_active())
+                || (cell.as_any().is::<ActiveMcpCalls>() && !cell.is_pending_tool())
                 || cell
                     .as_any()
                     .downcast_ref::<history_cell::ComputerActivityCell>()
@@ -1478,7 +1494,9 @@ impl ChatWidget {
             let (mention_bindings, text_elements) = recalled_mentions(items);
             self.bottom_pane
                 .record_replayed_user_message_history(HistoryEntry {
-                    text: display.message.clone(),
+                    text: display
+                        .editable_reply_text()
+                        .unwrap_or_else(|| display.message.clone()),
                     text_elements,
                     local_image_paths: display.local_images.clone(),
                     remote_image_urls: display.remote_image_urls.clone(),
@@ -1492,6 +1510,8 @@ impl ChatWidget {
         // Servers may omit media from receipts, so prefer the submission identity.
         let already_rendered = client_id.is_some()
             && self.last_rendered_user_message_client_id.as_deref() == client_id;
+        let scope_to_turn = self.thread_params_mode == crate::ThreadParamsMode::Cloud
+            && self.input_queue.has_unconfirmed_messages();
         let steers = &mut self.input_queue.pending_steers;
         let matching = match client_id {
             Some(id) => steers.iter().enumerate().position(|(index, pending)| {
@@ -1499,6 +1519,13 @@ impl ChatWidget {
                     && (pending.admitted_turn_id.is_some() || (index == 0 && !already_rendered))
             }),
             // Older app servers do not echo submission IDs.
+            None if scope_to_turn => {
+                let key = Self::pending_steer_compare_key_from_items(items);
+                let index = steers
+                    .iter()
+                    .position(|s| s.admitted_turn_id.as_deref() == Some(turn_id));
+                index.filter(|&i| !steers[i].needs_confirmation && steers[i].compare_key == key)
+            }
             None => steers.front().and_then(|pending| {
                 (pending.compare_key == Self::pending_steer_compare_key_from_items(items))
                     .then_some(0)
@@ -1528,6 +1555,9 @@ impl ChatWidget {
                 // Later receipts carry the wire media, which may differ from the local attachment.
                 self.last_rendered_user_message_display = Some(display);
                 self.last_rendered_user_message_client_id = Some(pending.client_id);
+            }
+            if pending.needs_confirmation {
+                self.maybe_send_next_queued_input();
             }
         } else if !already_rendered
             && !self.review.is_review_mode
@@ -1615,8 +1645,6 @@ impl ChatWidget {
             // Insert finalized cell into history and keep grouping consistent.
             if let Some(exec) = cell.as_any_mut().downcast_mut::<ExecCell>() {
                 exec.mark_failed();
-            } else if let Some(tool) = cell.as_any_mut().downcast_mut::<McpToolCallCell>() {
-                tool.mark_failed();
             } else if let Some(computer) = cell
                 .as_any_mut()
                 .downcast_mut::<history_cell::ComputerActivityCell>()
@@ -1719,6 +1747,21 @@ impl ChatWidget {
         if !merged_header && let Some(cell) = session_info_cell {
             self.add_boxed_history(cell);
         }
+    }
+
+    /// A command run alongside a turn must not commit the live tool or answer.
+    pub(crate) fn add_command_feedback(&mut self, result: Result<String, String>) {
+        let cell = match result {
+            Ok(message) => history_cell::new_info_event(message, /*hint*/ None),
+            Err(message) => history_cell::new_error_event(message),
+        };
+        if self.is_user_turn_pending_or_running() {
+            self.app_event_tx
+                .send(AppEvent::InsertHistoryCell(Box::new(cell)));
+        } else {
+            self.add_to_history(cell);
+        }
+        self.request_redraw();
     }
 
     pub(crate) fn add_info_message(&mut self, message: String, hint: Option<String>) {
@@ -1956,16 +1999,16 @@ impl ChatWidget {
         self.bottom_pane.insert_str(text);
     }
 
-    pub(crate) fn set_remote_image_urls(&mut self, remote_image_urls: Vec<String>) {
+    pub(crate) fn set_remote_image_urls(&mut self, remote_image_urls: Vec<Arc<str>>) {
         self.bottom_pane.set_remote_image_urls(remote_image_urls);
     }
 
-    fn take_remote_image_urls(&mut self) -> Vec<String> {
+    fn take_remote_image_urls(&mut self) -> Vec<Arc<str>> {
         self.bottom_pane.take_remote_image_urls()
     }
 
     #[cfg(test)]
-    pub(crate) fn remote_image_urls(&self) -> Vec<String> {
+    pub(crate) fn remote_image_urls(&self) -> Vec<Arc<str>> {
         self.bottom_pane.remote_image_urls()
     }
 
@@ -1988,7 +2031,7 @@ impl ChatWidget {
 
     /// Keep stale input blocked while a pending terminal drain defers the frame.
     pub(crate) fn begin_prompt_draw(&mut self) {
-        self.bottom_pane.archive_prompt_needs_redraw = false;
+        self.bottom_pane.begin_prompt_draw();
     }
 
     pub(crate) fn show_esc_backtrack_hint(&mut self) {
@@ -2034,7 +2077,6 @@ impl ChatWidget {
         }
         match &self.codex_op_target {
             CodexOpTarget::Direct(codex_op_tx) => {
-                crate::session_log::log_outbound_op(&op);
                 let is_review = op.is_review();
                 if let Err(e) = codex_op_tx.send(op) {
                     tracing::error!("failed to submit op: {e}");
@@ -2102,7 +2144,7 @@ impl ChatWidget {
         self.app_event_tx.send(AppEvent::RefreshPluginMentions);
     }
 
-    fn cloud_sign_in_changed(error: &color_eyre::Report) -> bool {
+    pub(crate) fn cloud_sign_in_changed(error: &color_eyre::Report) -> bool {
         matches!(
             error.downcast_ref::<TypedRequestError>(),
             Some(TypedRequestError::Transport { source, .. })

@@ -14,6 +14,7 @@ use std::path::Path;
 
 pub const DEFAULT_PLUGIN_VERSION: &str = "local";
 pub const PLUGINS_CACHE_DIR: &str = "plugins/cache";
+pub const REMOTE_PLUGIN_STAGING_DIR: &str = ".remote-plugin-install-staging";
 pub const REMOTE_PLUGIN_INSTALL_METADATA_FILE: &str = ".codex-remote-plugin-install.json";
 pub const REMOTE_PLUGIN_INSTALL_METADATA_SCHEMA_VERSION: u8 = 1;
 
@@ -111,7 +112,8 @@ pub fn read_remote_plugin_id(path: &Path) -> io::Result<Option<String>> {
             "remote installation metadata exceeds its byte limit",
         ));
     }
-    let contents = std::str::from_utf8(&contents).map_err(io::Error::other)?;
+    let contents = std::str::from_utf8(&contents)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let id = parse_remote_plugin_id(contents)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if id.len() > MAX_REMOTE_PLUGIN_ID_BYTES {

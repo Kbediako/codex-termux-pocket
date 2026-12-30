@@ -116,6 +116,7 @@ impl App {
             }
             return Ok(AppRunControl::Continue);
         }
+        self.cancel_cloud_selection();
         self.cancel_cloud_inventory_refresh(app_server).await;
         // Keep folder consent and config loading off the session-start stack frame.
         let Some((config, local_settings, remote_cwd, mut choices)) = Box::pin(
@@ -242,11 +243,18 @@ impl App {
                 self.agents_overview_retained_worktree_error(checkout, /*title*/ None, error);
                 return Ok(AppRunControl::Continue);
             }
+            self.threads.overview.established_tasks.insert(thread_id);
         }
         self.threads
             .overview
             .blank_sessions
             .insert(thread_id, started.clone());
+        let provider_fallback = choices
+            .provider_fallback
+            .and_then(|fallback| fallback.confirmed(&started.session));
+        let provider_warning = choices
+            .provider_warning
+            .and_then(|warning| warning.confirmed(&config, &started.session));
         // Use the dashboard's existing attachment path, which preserves running agents
         // and unsent input in the previous session. Do not send an initial turn.
         let control = Box::pin(self.attach_agents_overview_thread(
@@ -275,9 +283,13 @@ impl App {
                     "Could not open the new session.",
                 );
             }
-        } else if self.agents_overview.workspace.is_open() {
-            self.focus_workspace_composer(tui);
-            self.show_started_task(thread_id, *thread);
+        } else {
+            self.provider_fallback = provider_fallback;
+            self.finish_model_discovery(provider_warning);
+            if self.agents_overview.workspace.is_open() {
+                self.focus_workspace_composer(tui);
+                self.show_started_task(thread_id, *thread);
+            }
         }
         Ok(control)
     }

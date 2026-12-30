@@ -76,7 +76,8 @@ impl App {
     pub(super) fn has_compatible_model_catalog(&self, widget: &ChatWidget) -> bool {
         let scoped = widget.daybreak_uses_api_key_auth();
         scoped == self.chat_widget.daybreak_uses_api_key_auth()
-            && widget.model_catalog().provider() == self.model_catalog.provider()
+            && (widget.model_catalog().shares_cache(&self.model_catalog)
+                || widget.model_catalog().provider() == self.model_catalog.provider())
             && (!scoped || widget.session_cwd() == self.chat_widget.session_cwd())
     }
 
@@ -115,9 +116,8 @@ impl App {
         let widget = &mut self.thread_views.current_mut().chat_widget;
         if same_backend && !widget.daybreak_uses_api_key_auth() {
             widget.refresh_retained_model_catalog(Arc::clone(&self.model_catalog));
-        } else {
-            self.model_catalog = widget.model_catalog();
         }
+        self.model_catalog = widget.model_catalog();
         if let Some(frame) = presented {
             self.conversation_frame = frame;
         }
@@ -267,6 +267,19 @@ impl App {
         thread_id: ThreadId,
     ) -> bool {
         let docked_resume = self.docked_task_opening(tui);
+        if self
+            .current_displayed_thread_id()
+            .is_some_and(|id| id != thread_id)
+            && let Some(pane) = self.threads.sidebars.get_mut(&self.sidebar_parent())
+        {
+            pane.desktop_click = None;
+        }
+        if let Some((parent, agent)) = self.docked_agent()
+            && matches!(self.current_displayed_thread_id(), Some(id) if id != thread_id)
+            && (thread_id == parent || thread_id == agent)
+        {
+            self.sidebar_mut().focus_document_request = None;
+        }
         let preserve_screen = self.side_retention_enabled(tui)
             && (docked_resume
                 || self.selection_side_parent(thread_id).is_some_and(|parent| {
@@ -512,6 +525,9 @@ impl App {
                     .and_then(|key| self.thread_views.remove(key))
                     .map(super::voice_owner::BackgroundVoice),
             };
+        }
+        if same_backend && self.chat_widget.thread_params_mode == crate::ThreadParamsMode::Cloud {
+            self.bind_cloud_account_skills(self.selected_backend_id());
         }
         thread_links::defer_parent_input(&mut self.thread_views);
         self.refresh_agent_picker();

@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::ops::Deref;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::bottom_pane::CommandPrefixHandling;
 use crate::bottom_pane::LocalImageAttachment;
@@ -40,7 +41,7 @@ pub(crate) struct UserMessage {
     ///
     /// Unlike `local_images`, these are not created by TUI image attach/paste
     /// flows. The TUI can restore and remove them while editing/backtracking.
-    pub(crate) remote_image_urls: Vec<String>,
+    pub(crate) remote_image_urls: Vec<Arc<str>>,
     pub(crate) text_elements: Vec<TextElement>,
     pub(crate) mention_bindings: Vec<MentionBinding>,
 }
@@ -105,6 +106,10 @@ pub(super) struct QueuedUserMessage {
     pub(super) prepared_images: Option<Vec<UserInput>>,
     pub(super) action: QueuedInputAction,
     pub(super) delivery: MessageDelivery,
+    /// A recovered item must not replace a live draft, even if Esc changes its delivery.
+    pub(super) protect_draft_on_recall: bool,
+    /// Legacy echoes are ambiguous only among steers admitted to the same turn.
+    pub(super) legacy_steer_turn: Option<String>,
     pub(super) pending_pastes: Vec<(String, String)>,
     pub(super) source: UserMessageSource,
 }
@@ -117,6 +122,14 @@ impl QueuedUserMessage {
             QueuedInputAction::ParseSlash
             | QueuedInputAction::PersistentCommand
             | QueuedInputAction::RunShell => false,
+        }
+    }
+
+    pub(super) fn steer_turn_id(&self) -> Option<&str> {
+        match &self.delivery {
+            MessageDelivery::HeldSteer { turn_id, .. }
+            | MessageDelivery::RetrySteer { turn_id, .. } => Some(turn_id),
+            _ => None,
         }
     }
 
@@ -148,6 +161,8 @@ impl QueuedUserMessage {
             prepared_images: None,
             action,
             delivery: MessageDelivery::Unsent,
+            protect_draft_on_recall: false,
+            legacy_steer_turn: None,
             pending_pastes: Vec::new(),
             source: UserMessageSource::Prompt,
         }
@@ -184,7 +199,7 @@ pub(super) struct ThreadComposerState {
     pub(super) command_prefix: CommandPrefixHandling,
     pub(super) disconnected_command: Option<crate::bottom_pane::DisconnectedCommandState>,
     pub(super) local_images: Vec<LocalImageAttachment>,
-    pub(super) remote_image_urls: Vec<String>,
+    pub(super) remote_image_urls: Vec<Arc<str>>,
     pub(super) text_elements: Vec<TextElement>,
     pub(super) mention_bindings: Vec<MentionBinding>,
     pub(super) pending_pastes: Vec<(String, String)>,
@@ -241,12 +256,67 @@ pub(crate) struct ThreadInputStateRestoreMode {
 }
 
 impl UserMessage {
+    /// Match before filtering. Dropping just the binding lets an identical later
+    /// label claim its span when the remaining references are encoded.
+    pub(super) fn retain_task_mentions(&mut self, supported: impl Fn(&str) -> bool) {
+        let remove = |binding: &MentionBinding| {
+            crate::task_mentions::valid_thread_path(&binding.path).is_some()
+                && !supported(&binding.path)
+        };
+        if !self.mention_bindings.iter().any(remove) {
+            return;
+        }
+        let mut unbound = HashSet::new();
+        let mut elements = app_server_text_elements(&self.text_elements);
+        self.text = crate::mention_codec::rewrite_mention_elements(
+            &self.text,
+            &mut elements,
+            &self.mention_bindings,
+            |binding, start| {
+                if !remove(binding) {
+                    return None;
+                }
+                unbound.insert(start);
+                Some(format!(
+                    "@{}",
+                    crate::task_mentions::inert_title(&binding.mention)
+                ))
+            },
+        );
+        self.text_elements = self
+            .text_elements
+            .iter()
+            .zip(elements)
+            .filter(|(original, _)| !unbound.contains(&original.byte_range.start))
+            .map(|(_, rebased)| rebased.into())
+            .collect();
+        self.mention_bindings.retain(|binding| !remove(binding));
+    }
+
     pub(super) fn prepend_prefix(&mut self, prefix: &str) {
         self.text.insert_str(0, prefix);
         for element in &mut self.text_elements {
             element.byte_range.start += prefix.len();
             element.byte_range.end += prefix.len();
         }
+    }
+
+    /// Reconstruct the command as typed, including after asynchronous image preparation.
+    pub(super) fn for_retry(
+        self,
+        history_record: &UserMessageHistoryRecord,
+        source: UserMessageSource,
+    ) -> Self {
+        let mut message = user_message_for_restore(self, history_record);
+        if source == UserMessageSource::InlinePlan {
+            message.prepend_prefix("/plan ");
+        } else if crate::bottom_pane::prompt_args::parse_slash_name(&message.text)
+            .is_some_and(|(name, _, _)| !name.contains('/'))
+        {
+            // The composer trims an escaped slash before sending a literal prompt.
+            message.prepend_prefix(" ");
+        }
+        message
     }
 }
 
@@ -283,6 +353,8 @@ pub(crate) struct PendingSteer {
     /// The admission identifies the turn whose interruption can discard this input.
     pub(super) admitted_turn_id: Option<String>,
     pub(super) retry_on_interrupt: bool,
+    /// After a stream gap, only a matching receipt can release queued follow-ups.
+    pub(super) needs_confirmation: bool,
     pub(super) optimistically_rendered: bool,
     pub(super) user_message: UserMessage,
     pub(super) history_record: UserMessageHistoryRecord,
@@ -560,7 +632,7 @@ pub(super) fn user_message_for_restore(
             ..message
         },
         UserMessageHistoryRecord::Override(_) | UserMessageHistoryRecord::UserMessageText => {
-            if let Some(text) = crate::async_question_reply::display_text(&message.text) {
+            if let Some(text) = crate::async_question_reply::editable_text(&message.text) {
                 message.text = text;
                 message.text_elements.clear();
             }
@@ -658,9 +730,16 @@ pub(crate) struct UserMessageDisplay {
     pub(crate) message: String,
     // Keep distinct replies distinct when their visible question and answer text match.
     pub(super) replies: Vec<crate::async_question_reply::AsyncQuestionReply>,
-    pub(crate) remote_image_urls: Vec<String>,
+    pub(crate) remote_image_urls: Vec<Arc<str>>,
     pub(crate) local_images: Vec<PathBuf>,
     pub(crate) text_elements: Vec<TextElement>,
+}
+
+impl UserMessageDisplay {
+    pub(crate) fn editable_reply_text(&self) -> Option<String> {
+        (!self.replies.is_empty())
+            .then(|| crate::async_question_reply::editable_replies(&self.replies))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -954,7 +1033,18 @@ pub(crate) fn recalled_mentions(items: &[UserInput]) -> (Vec<MentionBinding>, Ve
             }
         }
     }
-    mention_bindings.retain(|(start, _)| !unassigned.contains(start));
+    // An app-server client can supply both the link and its spans. Keep the
+    // displayed title inert on prompt recall or edit until the user selects it.
+    mention_bindings.retain(|(start, binding)| {
+        if binding
+            .path
+            .starts_with(crate::task_mentions::CLOUD_THREAD_PREFIX)
+        {
+            unassigned.insert(*start);
+            return false;
+        }
+        !unassigned.contains(start)
+    });
     mention_bindings.sort_by_key(|(position, _)| *position);
     let bindings = mention_bindings
         .into_iter()
@@ -988,7 +1078,7 @@ impl ChatWidget {
         message: String,
         text_elements: Vec<TextElement>,
         local_images: Vec<PathBuf>,
-        remote_image_urls: Vec<String>,
+        remote_image_urls: Vec<Arc<str>>,
     ) -> UserMessageDisplay {
         let replies = crate::async_question_reply::parse(&message);
         let (message, prompt_request_offset) =
@@ -1126,13 +1216,15 @@ impl ChatWidget {
             }
         }
 
-        text_elements.retain(|element| !unassigned.contains(&element.byte_range.start));
         if !spans.is_empty() {
             text_elements.extend(spans);
             text_elements.sort_by_key(|element| element.byte_range.start);
         }
-        (message, text_elements) =
-            crate::task_mentions::decode_mention_links(&message, text_elements);
+        (message, text_elements) = crate::task_mentions::decode_mention_links_omitting_spans(
+            &message,
+            text_elements,
+            unassigned,
+        );
 
         Self::user_message_display_from_parts(
             message,
@@ -1163,6 +1255,34 @@ pub(super) fn remove_confirmed_queued_messages(
 }
 
 impl ThreadInputState {
+    /// Manual reopen replays history before restoring the queue. Check the turn that
+    /// owned the input, even when another client requested the stop.
+    pub(crate) fn reconcile_reopened_queue<'a>(
+        &mut self,
+        turns: impl DoubleEndedIterator<Item = &'a codex_app_server_protocol::Turn> + Clone,
+    ) {
+        use codex_app_server_protocol::TurnStatus;
+
+        let owner = |id: &str| turns.clone().rfind(|turn| turn.id == id);
+        self.recovered_queue |= self.queued_user_messages.iter().any(|message| {
+            message.protect_draft_on_recall
+                && match &message.delivery {
+                    MessageDelivery::Unsent => self
+                        .input_turn_id
+                        .as_deref()
+                        .and_then(owner)
+                        .is_some_and(|t| t.status == TurnStatus::Interrupted),
+                    // Keep a prior interrupt hold unless history settles every tagged turn.
+                    MessageDelivery::RestoreIfInterrupted(ids) => ids.iter().any(|id| {
+                        owner(id).is_none_or(|t| {
+                            !matches!(t.status, TurnStatus::Completed | TurnStatus::Failed)
+                        })
+                    }),
+                    _ => false,
+                }
+        });
+    }
+
     pub(crate) fn reconcile_confirmed_messages(&mut self, confirmed_ids: &[String]) {
         self.pending_steers
             .retain(|steer| !confirmed_ids.contains(&steer.client_id));

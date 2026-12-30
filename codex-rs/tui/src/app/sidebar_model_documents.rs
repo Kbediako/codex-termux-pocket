@@ -45,8 +45,8 @@ impl App {
             server,
             source,
             document.original_path,
-            document.path,
-            document.location,
+            document.path.into(),
+            crate::markdown_render::PreviewTarget::File(document.location),
             DocumentOrigin::Model,
         )?;
         // Leave a live companion selected so its composer remains visible.

@@ -1,3 +1,4 @@
+use codex_core_plugins::CompositePluginProvider;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -421,6 +422,7 @@ impl MessageProcessor {
                 config.as_ref(),
                 startup,
                 codex_core::CodexAppsToolsCache::default(),
+                Arc::new(CompositePluginProvider::local_and_remote()),
                 session_source,
                 environment_manager,
                 thread_extensions(
@@ -548,6 +550,7 @@ impl MessageProcessor {
             auth_manager.clone(),
             Arc::clone(&thread_manager),
             Arc::clone(&config),
+            config_manager.clone(),
             feedback,
             log_db.clone(),
             state_db.clone(),
@@ -898,6 +901,8 @@ impl MessageProcessor {
                 ServerNotification::RemoteControlStatusChanged(status),
             )
             .await;
+        // Embedded clients can supply a catalog in memory that a config reload would discard.
+        self.catalog_processor.connection_initialized().await;
         self.connection_initialized(activation.id, activation.request_attestation)
             .await;
         activation.broadcasts.open();
@@ -1863,7 +1868,9 @@ impl MessageProcessor {
                 self.plugin_processor.plugin_uninstall(params).await
             }
             ClientRequest::ModelList { params, .. } => {
-                self.catalog_processor.model_list(params).await
+                self.catalog_processor
+                    .model_list(request_id.clone(), params)
+                    .await
             }
             ClientRequest::ExperimentalFeatureList { params, .. } => {
                 self.catalog_processor
@@ -1931,9 +1938,8 @@ impl MessageProcessor {
                     .await
             }
             ClientRequest::ThreadRealtimeStart { params, .. } => {
-                let sideband_base_url = None;
                 self.turn_processor
-                    .thread_realtime_start(&request_id, params, sideband_base_url)
+                    .thread_realtime_start(&request_id, params, session.origin)
                     .await
             }
             ClientRequest::ThreadRealtimeAppendAudio { params, .. } => {
@@ -2116,6 +2122,11 @@ impl MessageProcessor {
             }
             ClientRequest::GetWorkspaceMessages { .. } => {
                 self.account_processor.get_workspace_messages().await
+            }
+            ClientRequest::DismissOrganizationMessage { params, .. } => {
+                self.account_processor
+                    .dismiss_organization_message(params)
+                    .await
             }
             ClientRequest::SendAddCreditsNudgeEmail { params, .. } => {
                 self.account_processor

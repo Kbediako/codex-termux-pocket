@@ -1,6 +1,7 @@
 use super::agent_control::HostRuntime;
 use anyhow::Context;
 use anyhow::Result;
+use assert_matches::assert_matches;
 use codex_core::AgentRuntimeOwnership;
 use codex_core::AgentServiceTier;
 use codex_core::AgentTurnAdmission;
@@ -405,15 +406,13 @@ async fn pending_host_tier_settings_reply_does_not_block_interrupt() -> Result<(
         service_tier: Some(Some("flex".into())),
         ..Default::default()
     });
-    assert_eq!(
+    assert_matches!(
         tokio::time::timeout(
             Duration::from_secs(10),
             root.steer_turn(steer, turn_id.clone())
         )
         .await??,
-        SteerSubmission::Steered {
-            turn_id: turn_id.clone()
-        }
+        SteerSubmission::Steered { turn_id: actual, user_item_uuid: Some(_) } if actual == turn_id
     );
     let steered = handoffs.try_recv().expect("steered tier handoff");
     assert_eq!(steered.value.as_deref(), Some("flex"));
@@ -1201,9 +1200,13 @@ async fn websocket_first_turn_skips_unsent_prewarm_during_handshake() -> Result<
     assert!(first.get("generate").is_none());
     assert!(first.get("previous_response_id").is_none());
     assert_eq!(first["reasoning"]["effort"], "high");
-    assert!(first["input"].as_array().unwrap().contains(
-        &super::reasoning_effort_override::effort_update(ReasoningEffort::High)
-    ));
+    assert!(
+        first["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["type"] != "configuration_update")
+    );
     server.shutdown().await;
     Ok(())
 }

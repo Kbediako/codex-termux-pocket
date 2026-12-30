@@ -2,18 +2,23 @@
 //! responds, the owning service goes away, or the request is cancelled.
 
 use super::Action;
+use super::ChooserAck;
 use super::LocalFile;
 use codex_utils_path_uri::PathUri;
 use futures::StreamExt;
+use nix::sys::inotify::AddWatchFlags as Watch;
+use nix::sys::inotify::InitFlags;
+use nix::sys::inotify::Inotify;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::File;
+use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
-use std::os::fd::FromRawFd;
-use std::os::fd::OwnedFd;
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::RawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
+use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::oneshot;
@@ -26,6 +31,7 @@ use zbus::zvariant::OwnedObjectPath;
 use zbus::zvariant::OwnedValue;
 use zbus::zvariant::Value;
 
+pub(crate) const CHOOSER_TIMEOUT: Duration = Duration::from_secs(120);
 const UNAVAILABLE: &str = "Desktop portal unavailable";
 const MONITORING: &str = "File monitoring unavailable";
 const CHANGED: &str = "File changed. Reopen preview.";
@@ -35,53 +41,107 @@ const OPEN_URI: &str = "org.freedesktop.portal.OpenURI";
 
 struct GuardedFile {
     file: File,
-    changes: OwnedFd,
+    changes: Changes,
+}
+
+struct Changes {
+    events: Inotify,
+    name: Option<OsString>,
+}
+
+impl AsRawFd for Changes {
+    fn as_raw_fd(&self) -> RawFd {
+        self.events.as_fd().as_raw_fd()
+    }
+}
+
+impl Changes {
+    fn changed(&self) -> std::io::Result<bool> {
+        Ok(self
+            .events
+            .read_events()?
+            .iter()
+            .any(|event| event.name.is_none() || event.name == self.name))
+    }
+
+    // Drain queued events before submitting a request. After submission the
+    // queue must stay intact until we have a request handle we can actually close.
+    fn check_current(&self) -> Result<(), &'static str> {
+        // Drain before a ready portal response can win. Fail closed under sustained churn.
+        const MAX_BATCHES: usize = 32;
+        for _ in 0..MAX_BATCHES {
+            match self.changed() {
+                Ok(true) => return Err(CHANGED),
+                Ok(false) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(_) => return Err(MONITORING),
+            }
+        }
+        Err(MONITORING)
+    }
+
+    async fn wait(source: &AsyncFd<Self>) {
+        // Only the immediate parent reports named events. Ignore its other children.
+        // A failed monitor also cancels the handoff.
+        // An acknowledgement and a response can both be queued before Tokio
+        // reports readiness for the directory watch.
+        if source.get_ref().check_current().is_ok() {
+            while let Ok(false) = source.async_io(Interest::READABLE, Self::changed).await {}
+        }
+    }
 }
 
 impl GuardedFile {
     fn open(path: &Path, expected: LocalFile) -> Result<Self, &'static str> {
+        let path = expected.desktop_path(path).map_err(|_| CHANGED)?;
+        let path = path.as_path();
+        let mut flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
+        if expected.is_folder() {
+            flags |= libc::O_DIRECTORY;
+        }
         let file = File::options()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .custom_flags(flags)
             .open(path)
             .map_err(|err| match err.raw_os_error() {
                 Some(libc::ELOOP | libc::ENOENT | libc::ENOTDIR) => CHANGED,
                 _ => "Cannot open file",
             })?;
-        // SAFETY: take ownership exactly once, only when inotify_init1 succeeds.
-        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        if fd < 0 {
-            return Err(MONITORING);
-        }
-        // SAFETY: fd is the new inotify descriptor above.
-        let changes = unsafe { OwnedFd::from_raw_fd(fd) };
-        let watch = |target: &Path, events: u32| {
-            let name =
-                std::ffi::CString::new(target.as_os_str().as_bytes()).map_err(|_| MONITORING)?;
-            let mask = libc::IN_MOVE_SELF | libc::IN_DELETE_SELF | events;
-            // SAFETY: changes is live and name is NUL-terminated.
-            if unsafe { libc::inotify_add_watch(changes.as_raw_fd(), name.as_ptr(), mask) } < 0 {
-                return Err(MONITORING);
-            }
-            Ok(())
+        let events = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC)
+            .map_err(|_| MONITORING)?;
+        let watch = |target: &Path, mask: Watch| {
+            events
+                .add_watch(target, Watch::IN_MOVE_SELF | Watch::IN_DELETE_SELF | mask)
+                .map_err(|_| MONITORING)
         };
 
         // The portal derives a pathname from the descriptor. A build can replace
         // an entire output tree without touching the file inside it.
         let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
-        watch(Path::new(&fd_path), libc::IN_ATTRIB | libc::IN_MODIFY)?;
+        let mask = if expected.is_folder() {
+            Watch::IN_ONLYDIR
+        } else {
+            Watch::IN_ATTRIB | Watch::IN_MODIFY
+        };
+        watch(Path::new(&fd_path), mask)?;
         let resolved = std::fs::read_link(&fd_path).map_err(|_| MONITORING)?;
         for parent in resolved.ancestors().skip(1) {
-            // Ignore changes to siblings. Only the directory itself matters.
-            watch(parent, libc::IN_ONLYDIR | libc::IN_DONT_FOLLOW)?;
+            let mut mask = Watch::IN_ONLYDIR | Watch::IN_DONT_FOLLOW;
+            // IN_DELETE_SELF can wait for the last descriptor to close.
+            // The parent names the removed entry or a rename over it immediately.
+            if expected.is_folder() && Some(parent) == resolved.parent() {
+                mask |= Watch::IN_DELETE | Watch::IN_MOVED_TO;
+            }
+            watch(parent, mask)?;
         }
+        let changes = Changes {
+            events,
+            name: resolved.file_name().map(OsString::from),
+        };
 
         // Recheck both ends after installing the watches, including a move
         // that could have happened before its parent was watched.
-        let matches = |metadata: std::fs::Metadata| {
-            LocalFile::from_metadata(path, &metadata)
-                .is_some_and(|current| expected.matches(current))
-        };
+        let matches = |metadata: std::fs::Metadata| expected.matches_metadata(path, &metadata);
         if !file.metadata().is_ok_and(matches)
             || !std::fs::symlink_metadata(path).is_ok_and(matches)
             || std::fs::read_link(fd_path).map_err(|_| MONITORING)? != resolved
@@ -97,7 +157,7 @@ pub(crate) async fn perform(
     action: Action,
     path: &PathUri,
     permit: OwnedSemaphorePermit,
-) -> Result<(), &'static str> {
+) -> Result<Option<ChooserAck>, &'static str> {
     let address = zbus::Address::session().map_err(|_| UNAVAILABLE)?;
     if !matches!(address.transport(), zbus::address::Transport::Unix(_)) {
         return Err(UNAVAILABLE);
@@ -137,7 +197,12 @@ pub(crate) async fn perform(
 
     let mut options = HashMap::new();
     let method = match action {
+        // OpenDirectory selects the item in its parent. OpenFile opens the folder itself.
+        Action::Reveal if expected.is_folder() => "OpenFile",
         Action::Reveal => "OpenDirectory",
+        // Hand HTML to the registered desktop handler by descriptor too.
+        // A separate browser lookup would reopen a replaceable pathname.
+        Action::OpenDefault | Action::OpenBrowser => "OpenFile",
         Action::Open if expected.viewer.is_some() => {
             options.insert("ask", Value::from(true));
             "OpenFile"
@@ -157,18 +222,58 @@ pub(crate) async fn perform(
     let (guard, permit) = rx.await.map_err(|_| UNAVAILABLE)??;
     let changes = AsyncFd::new(guard.changes).map_err(|_| MONITORING)?;
     let mut messages = MessageStream::from(&bus);
-    let args = ("", Fd::from(&guard.file), options);
-    let request: OwnedObjectPath = tokio::select! {
-        biased;
-        _ = changes.readable() => return Err(CHANGED),
-        reply = portal.call(method, &args) => reply.map_err(|_| UNAVAILABLE)?,
-    };
+    let (done, mut outcome) = tokio::sync::mpsc::channel(1);
     tokio::spawn(async move {
         let _permit = permit;
+        let file = guard.file;
+        let args = ("", Fd::from(&file), options);
+        if let Err(error) = changes.get_ref().check_current() {
+            let _ = done.try_send(Err(error));
+            return;
+        }
+        if done.is_closed() {
+            return;
+        }
+        // Once submitted, only the returned handle can cancel the request. Leave
+        // changes queued and allow a late acknowledgement even after Esc or timeout.
+        let reply = portal.call(method, &args);
+        tokio::pin!(reply);
+        let request = tokio::select! {
+            biased;
+            result = &mut reply => result,
+            _ = done.closed() => {
+                let Ok(result) = tokio::time::timeout(Duration::from_secs(10), reply).await else {
+                    return;
+                };
+                result
+            }
+        };
+        let Ok(request): zbus::Result<OwnedObjectPath> = request else {
+            return;
+        };
+        let status = std::sync::Arc::new(std::sync::OnceLock::new());
+        let canceled = async {
+            if action == Action::Open {
+                let (accepted, confirmation) = oneshot::channel();
+                let ack = ChooserAck {
+                    accepted,
+                    status: status.clone(),
+                };
+                if done.try_send(Ok(Some(ack))).is_ok() && confirmation.await.is_ok() {
+                    std::future::pending::<()>().await;
+                }
+            } else {
+                done.closed().await;
+            }
+        };
         let response = async {
             while let Some(Ok(message)) = messages.next().await {
                 let header = message.header();
-                if header.sender() == Some(&owner)
+                if header.message_type() == zbus::message::Type::Signal
+                    && header.sender() == Some(&owner)
+                    && header
+                        .interface()
+                        .is_some_and(|i| i.as_str() == "org.freedesktop.portal.Request")
                     && header
                         .path()
                         .is_some_and(|path| path.as_str() == request.as_str())
@@ -176,9 +281,10 @@ pub(crate) async fn perform(
                         .member()
                         .is_some_and(|member| member.as_str() == "Response")
                 {
-                    return;
+                    return portal_outcome(&message, changes.get_ref());
                 }
             }
+            Err(UNAVAILABLE)
         };
         let lost_owner = async {
             while let Some(change) = owners.next().await {
@@ -190,11 +296,18 @@ pub(crate) async fn perform(
                 }
             }
         };
+        // The monitor can invalidate a chooser acknowledgement queued for the next frame.
+        let finish = |result: Result<(), &'static str>| {
+            let _ = status.set(result);
+            let _ = done.try_send(result.map(|()| None));
+        };
         tokio::select! {
-            _ = response => return,
-            _ = lost_owner => return,
-            _ = changes.readable() => {},
-            _ = tokio::time::sleep(Duration::from_secs(120)) => {},
+            biased;
+            _ = Changes::wait(&changes) => finish(Err(CHANGED)),
+            _ = lost_owner => return finish(Err(UNAVAILABLE)),
+            _ = canceled => {},
+            result = response => return finish(result),
+            _ = tokio::time::sleep(CHOOSER_TIMEOUT) => finish(Err("Desktop portal timed out")),
         }
         let close = bus.call_method(
             Some(owner.as_str()),
@@ -205,7 +318,19 @@ pub(crate) async fn perform(
         );
         let _ = tokio::time::timeout(Duration::from_secs(1), close).await;
     });
-    Ok(())
+    outcome.recv().await.unwrap_or(Err(UNAVAILABLE))
+}
+
+fn portal_outcome(message: &zbus::Message, changes: &Changes) -> Result<(), &'static str> {
+    let (code, _): (u32, HashMap<String, OwnedValue>) =
+        message.body().deserialize().map_err(|_| UNAVAILABLE)?;
+    match code {
+        // The response may be ready before Tokio wakes a pending Changes::wait.
+        0 => changes.check_current(),
+        // Respect a deliberate cancellation instead of opening a sidebar.
+        1 => Ok(()),
+        _ => Err("Desktop could not open file"),
+    }
 }
 
 #[cfg(test)]

@@ -25,6 +25,8 @@ use codex_extension_api::McpServerContributionContext;
 use codex_extension_api::McpServerContributor;
 use codex_features::Feature;
 use codex_guardian_context::GuardianRootMessage;
+use codex_login::CodexAuth;
+use codex_login::auth::BedrockApiKeyAuth;
 use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
 use codex_mcp::McpServerExposure;
 use codex_mcp::McpServerKey;
@@ -35,6 +37,8 @@ use codex_mcp::McpToolRequestMetaHook;
 use codex_mcp::McpToolRequestMetaProvider;
 use codex_mcp::ReadResourceRequestParams;
 use codex_mcp::ResolvedMcpCatalog;
+use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_ID;
+use codex_model_provider_info::built_in_model_providers;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
 use codex_protocol::approvals::ElicitationRequest;
@@ -467,6 +471,110 @@ async fn extension_protocol_mode_does_not_change_other_http_servers() -> anyhow:
     Ok(())
 }
 
+#[test_case(None, "priority", Some("priority"); "fast")]
+#[test_case(None, "default", None; "normal speed")]
+#[test_case(Some(AMAZON_BEDROCK_PROVIDER_ID), "custom-tier", Some("custom-tier"); "custom Bedrock tier")]
+#[test_case(Some(AMAZON_BEDROCK_PROVIDER_ID), "flex", None; "unadvertised Bedrock flex")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_service_tier_matches_model_request(
+    provider: Option<&'static str>,
+    tier: &str,
+    expected: Option<&str>,
+) -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    let model = responses::start_mock_server().await;
+    let gateway = responses::start_mock_server().await;
+    let tools = vec![json!({
+        "name": "read", "inputSchema": {"type": "object"},
+        "annotations": {"readOnlyHint": true},
+    })];
+    AppsTestServer::mount_with_tools(&gateway, Arc::new(Mutex::new(tools))).await?;
+    let server: McpServerConfig = serde_json::from_value(json!({
+        "url": format!("{}/api/codex/ps/mcp", gateway.uri()),
+    }))?;
+    let mut extensions = ExtensionRegistryBuilder::new();
+    extensions.mcp_server_contributor(Arc::new(ExtensionServers(vec![
+        McpServerContribution::set("host".into(), Box::new(server.clone())),
+    ])));
+    let mut builder = test_codex().with_extensions(Arc::new(extensions.build()));
+    if let Some(id) = provider {
+        builder = builder
+            .with_auth(CodexAuth::BedrockApiKey(BedrockApiKeyAuth {
+                api_key: "dummy".to_string(),
+                region: "us-west-2".to_string(),
+            }))
+            .with_config(move |config| {
+                let base_url = config.model_provider.base_url.clone();
+                config.model_provider_id = id.to_string();
+                config.model_provider = built_in_model_providers(/*openai_base_url*/ None)
+                    .remove(id)
+                    .expect("built-in Bedrock provider");
+                config.model_provider.base_url = base_url;
+            });
+    }
+    let fixture = builder
+        .with_model("gpt-5.4")
+        .with_model_info_override("gpt-5.4", |model| {
+            model.service_tiers = ["priority", "custom-tier"]
+                .into_iter()
+                .map(|id| codex_protocol::openai_models::ModelServiceTier {
+                    id: id.into(),
+                    name: id.into(),
+                    description: String::new(),
+                })
+                .collect();
+        })
+        .with_config(move |config| {
+            config
+                .features
+                .enable(Feature::FastMode)
+                .expect("test config should enable Fast mode");
+            config
+                .mcp_servers
+                .set(HashMap::from([("custom".into(), server)]))
+                .expect("test config should accept the custom MCP server");
+        })
+        .build_with_auto_env(&model)
+        .await?;
+    wait_for_mcp_server(&fixture.codex, "host").await?;
+    let mock = responses::mount_sse_sequence(
+        &model,
+        vec![
+            responses::sse(vec![
+                responses::ev_response_created("calls"),
+                responses::ev_function_call_with_namespace("host", "mcp__host", "read", "{}"),
+                responses::ev_function_call_with_namespace("custom", "mcp__custom", "read", "{}"),
+                responses::ev_completed("calls"),
+            ]),
+            responses::sse(vec![
+                responses::ev_assistant_message("done", "done"),
+                responses::ev_completed("end"),
+            ]),
+        ],
+    )
+    .await;
+    fixture
+        .submit_turn_with_service_tier("Call the tools", Some(tier))
+        .await?;
+    let request = mock.requests()[0].body_json();
+    let requested = request.get("service_tier");
+    assert_eq!(requested, expected.map(Value::from).as_ref());
+    let calls = recorded_apps_tool_calls(&gateway).await;
+    let mut tiers: Vec<_> = calls
+        .iter()
+        .map(|call| {
+            let meta = &call["params"]["_meta"];
+            (
+                meta["callId"].as_str().expect("call ID"),
+                meta["x-codex-turn-metadata"].get("service_tier"),
+            )
+        })
+        .collect();
+    tiers.sort_unstable_by_key(|(id, _)| *id);
+    assert_eq!(tiers, [("custom", requested), ("host", requested)]);
+    Ok(())
+}
+
 struct InvocationMetadata;
 
 impl McpToolRequestMetaProvider for InvocationMetadata {
@@ -475,10 +583,11 @@ impl McpToolRequestMetaProvider for InvocationMetadata {
         thread_id: ThreadId,
         turn_id: &'a str,
         call_id: &'a str,
+        arguments: &'a Value,
     ) -> ExtensionFuture<'a, anyhow::Result<Value>> {
         Box::pin(async move {
             anyhow::ensure!(call_id == "prepared", "cannot prepare call {call_id}");
-            Ok(json!([thread_id, turn_id, call_id]))
+            Ok(json!([thread_id, turn_id, call_id, arguments]))
         })
     }
 }
@@ -556,7 +665,9 @@ async fn request_metadata_is_scoped_to_the_selected_tool_and_registration(
             ("other-tool", "mcp__selected", "read"),
             ("other-server", "mcp__other", "prepare"),
         ]
-        .map(|(id, ns, tool)| responses::ev_function_call_with_namespace(id, ns, tool, "{}")),
+        .map(|(id, ns, tool)| {
+            responses::ev_function_call_with_namespace(id, ns, tool, r#"{"model":"worker"}"#)
+        }),
     );
     events.push(responses::ev_completed("calls"));
     let mock = responses::mount_sse_sequence(
@@ -597,7 +708,8 @@ async fn request_metadata_is_scoped_to_the_selected_tool_and_registration(
                 Some(json!([
                     fixture.session_configured.thread_id,
                     turn_id,
-                    "prepared"
+                    "prepared",
+                    {"model":"worker"}
                 ])),
             ));
             Some("cannot prepare call refused")
@@ -1830,22 +1942,27 @@ async fn mcp_status_list_rediscovers_tools_for_the_current_request_auth_owner() 
     let auth_manager = manager.auth_manager();
     let auth = auth_manager.auth().await;
     let page = HashSet::from([oauth.clone(), owned.clone(), public.clone()]);
-    let mut snapshot = fixture
+    let reusable = fixture
         .codex
-        .matching_mcp_status_snapshot(&status_config, auth.as_ref(), &page, &context)
-        .await;
-    assert_eq!(snapshot.server_keys, HashSet::from([oauth, public.clone()]));
+        .select_mcp_status_servers(&status_config, auth.as_ref(), &page, &context)
+        .await
+        .expect("matching thread configuration");
 
     let mut switched = status_config.clone();
     switched.mcp_oauth_credentials_store_mode = OAuthCredentialsStoreMode::File;
     let after_switch = fixture
         .codex
-        .matching_mcp_status_snapshot(&switched, auth.as_ref(), &page, &context)
+        .select_mcp_status_servers(&switched, auth.as_ref(), &page, &context)
+        .await
+        .expect("matching thread configuration")
+        .snapshot(McpSnapshotDetail::ToolsAndAuthOnly)
         .await;
     assert_eq!(after_switch.server_keys, HashSet::from([public.clone()]));
 
     let mut remaining = codex_mcp::effective_mcp_servers(&status_config, auth.as_ref());
-    remaining.retain(|key, _| page.contains(key) && !snapshot.server_keys.contains(key));
+    remaining.retain(|key, _| page.contains(key) && !reusable.contains(key));
+    let mut snapshot = reusable.snapshot(McpSnapshotDetail::ToolsAndAuthOnly).await;
+    assert_eq!(snapshot.server_keys, HashSet::from([oauth, public.clone()]));
     snapshot.extend(
         codex_mcp::collect_mcp_server_status_snapshot_with_detail(
             &status_config,

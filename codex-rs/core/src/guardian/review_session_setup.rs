@@ -54,7 +54,11 @@ impl PreparedGuardianContext {
         } else {
             None
         };
-        let parent_compaction = context_policy.parent_compaction(history.annotated_items())?;
+        // Board-backed reviewers may inherit reviewer history, never the agent's
+        // compaction summary as a fallback when a fork has no transcript cursor.
+        let parent_compaction = context_policy
+            .parent_compaction(history.annotated_items())?
+            .filter(|_| uses_root_evidence);
         let mut instructions = parent.inherited_instructions().await;
         context.capture_project_instructions(&parent).await;
         instructions.project_snapshot = context.project_instructions.clone();
@@ -103,6 +107,23 @@ impl PreparedGuardianContext {
         key.root_review_version = previous.reuse_key.root_review_version;
         key.parent_history_version = previous.reuse_key.parent_history_version;
         key == previous.reuse_key
+    }
+
+    /// Agent mail keeps the recipient's country and workspaces. Compare the
+    /// ready environments inherited at startup, ignoring reviewer-only permissions.
+    pub async fn can_share_session(&self, previous: &GuardianReviewSession) -> bool {
+        if !self.matches_session_configuration(previous) {
+            return false;
+        }
+        let current = previous.session.thread_config_snapshot().await;
+        let mut inherited = self.context.environments().turn_environments();
+        current.request_country == self.context.request_country
+            && current.environment_selections().iter().all(|selection| {
+                inherited
+                    .next()
+                    .is_some_and(|env| selection.has_same_workspace(&env.selection))
+            })
+            && inherited.next().is_none()
     }
 
     pub fn reuse_key(
@@ -271,7 +292,7 @@ impl PreparedGuardianContext {
             io,
             cancel_token: cancellation,
             reuse_key: context,
-            state: Mutex::new(state),
+            state: Arc::new(Mutex::new(state)),
         }
     }
 }

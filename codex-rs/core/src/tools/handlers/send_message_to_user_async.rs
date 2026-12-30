@@ -104,6 +104,7 @@ impl ToolExecutor<ToolInvocation> for SendMessageToUserAsyncHandler {
             let message = Self::parse_message(&payload)?;
 
             let item = TurnItem::AgentMessage(AgentMessageItem {
+                file_environment: step_context.environments.message_file_environment(),
                 moderation: None,
                 id: call_id.into(),
                 content: vec![AgentMessageContent::Text { text: message }],
@@ -111,6 +112,8 @@ impl ToolExecutor<ToolInvocation> for SendMessageToUserAsyncHandler {
                 memory_citation: None,
                 delivery: Some(AgentMessageDelivery::Async),
                 questions: None,
+                content_format: None,
+                rendering: None,
             });
             session.emit_turn_item_started(turn.as_ref(), &item).await;
             session.emit_turn_item_completed(turn.as_ref(), item).await;

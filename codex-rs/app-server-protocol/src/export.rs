@@ -51,6 +51,7 @@ const EXPERIMENTAL_CLIENT_METHOD_DEPENDENCY_TYPES: &[&str] = &[
     "BedrockEnvironmentCredential",
     "EnvironmentShellInfo",
     "EnvironmentStatusKind",
+    "FeedbackModelRequestShare",
     "GuardianAssessmentOutcome",
     "GuardianRootEvidenceMessage",
     "GuardianRootEvidence",
@@ -2242,6 +2243,10 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("missing account usage response fixture"))?,
         )?;
         assert!(account_usage_response_ts.contains("threadUsage?: ThreadUsage | null"));
+        let summary = &fixture_tree[Path::new("v2/PluginSummary.ts")];
+        assert!(
+            std::str::from_utf8(summary)?.contains("installedPath?: LegacyAppPathString | null")
+        );
         let mcp_login_completion_ts = std::str::from_utf8(
             fixture_tree
                 .get(Path::new("v2/McpServerOauthLoginCompletedNotification.ts"))
@@ -2441,6 +2446,8 @@ mod tests {
                 let legacy_optional_nullable_field = (path
                     == Path::new("v2/FsGetMetadataResponse.ts")
                     && field_prefix.trim() == "sizeBytes?")
+                    || (path == Path::new("v2/PluginSummary.ts")
+                        && field_prefix.trim() == "installedPath?")
                     // Sites updates distinguish omitted (inherit) from null (clear).
                     || (path == Path::new("v2/SiteReceipt.ts")
                         && matches!(field_prefix, "schedule_suggestion?" | "has_mcp?"))
@@ -2450,7 +2457,18 @@ mod tests {
                     || (path == Path::new("v2/ThreadUsage.ts")
                         && field_prefix.trim() == "nativeUsageUsdMicros?")
                     || (path == Path::new("v2/ThreadItem.ts")
-                        && matches!(field_prefix.trim(), "startedAtMs?" | "completedAtMs?"))
+                        && matches!(field_prefix.trim(), "startedAtMs?" | "completedAtMs?" | "pathUri?"))
+                    || ((path == Path::new("ImageGenerationItem.ts")
+                        || path == Path::new("v2/ThreadTurnMetadataGeneratedImage.ts"))
+                        && field_prefix.trim() == "savedPathUri?")
+                    || (path == Path::new("ImageGenerationInputImage.ts")
+                        && field_prefix.trim() == "pathUri?")
+                    // Clients pass history items to TurnToolOutput helpers. Older servers omit
+                    // the kind and current servers return null for unclassified outputs.
+                    || ((path == Path::new("v2/ThreadItem.ts")
+                        || path == Path::new("v2/TurnToolOutput.ts"))
+                        && field_prefix.trim() == "kind?"
+                        && contents[colon_idx + 1..].trim_start().starts_with("FunctionCallOutputKind | null"))
                     || ((path == Path::new("v2/ThreadResumeResponse.ts")
                         || path == Path::new("v2/ThreadTurnsListResponse.ts"))
                         && field_prefix.trim() == "itemsRevision?")
@@ -2458,6 +2476,10 @@ mod tests {
                         && field_prefix.trim() == "loginId?")
                     || (path == Path::new("v2/McpServerStatusUpdatedNotification.ts")
                         && field_prefix.trim() == "durationMs?")
+                    || (path == Path::new("v2/FileUpdateChange.ts")
+                        && field_prefix.trim() == "pathUri?")
+                    || (path == Path::new("v2/PatchChangeKind.ts")
+                        && field_prefix.trim() == "movePathUri?")
                     || (path == Path::new("v2/McpServerStatus.ts")
                         && matches!(field_prefix.trim(), "environmentId?" | "httpUrl?"))
                     || (path == Path::new("v2/ProcessExitedNotification.ts")

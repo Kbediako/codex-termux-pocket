@@ -1,10 +1,9 @@
 ---
 source: tui/src/app/tests.rs
-assertion_line: 6513
 expression: rendered
 ---
 
-  >_ OpenAI Codex (v0.0.0)
+  >_ OpenAI Codex (v0.181.0-alpha.34)
      <thread cwd>
 
 

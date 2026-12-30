@@ -105,6 +105,8 @@ use codex_utils_path_uri::PathUri;
 use core_test_support::AnswerPrompt;
 use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::assert_regex_match;
+use core_test_support::context_snapshot;
+use core_test_support::context_snapshot::ContextSnapshotOptions;
 use core_test_support::is_remote_test_environment;
 use core_test_support::responses;
 use core_test_support::responses::mount_models_once;
@@ -120,7 +122,6 @@ use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::test_env;
 use core_test_support::test_codex::turn_permission_fields;
 use core_test_support::test_docker_container_name;
-use core_test_support::tracing::NamedTraceEvents;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_mcp_server;
 use http::StatusCode;
@@ -708,6 +709,133 @@ async fn mcp_namespace_instructions_are_preserved_without_hiding_tools() -> anyh
     assert!(
         responses::namespace_child_tool(&body, "mcp__bounded", "echo").is_some(),
         "preserving the namespace must not hide a valid MCP tool"
+    );
+    Ok(())
+}
+
+#[test_case(false, "mixed_mcp_output_structured_only"; "structured_only_by_default")]
+#[test_case(true, "mixed_mcp_output_with_media"; "structured_then_media")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_mcp_output(mixed_output_enabled: bool, snapshot_name: &str) -> anyhow::Result<()> {
+    use wiremock::Mock;
+    use wiremock::Request;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::body_partial_json;
+    use wiremock::matchers::method;
+
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let mcp = MockServer::start().await;
+    let tool = json!({
+        "name": "compare_pages",
+        "description": "Compare two versions of a page.",
+        "inputSchema": {"type": "object", "properties": {}},
+    });
+    AppsTestServer::mount_with_tools(&mcp, Arc::new(Mutex::new(vec![tool]))).await?;
+    let mut png = Cursor::new(Vec::new());
+    DynamicImage::new_rgb8(2, 2).write_to(&mut png, image::ImageFormat::Png)?;
+    let after = BASE64_STANDARD.encode(png.into_inner());
+    let result = json!({
+        "structuredContent": {"changed": true},
+        "content": [
+            {"type": "text", "text": r#"{ "changed": true }"#},
+            {"type": "image", "mimeType": "image/png", "data": OPENAI_PNG.trim_start_matches("data:image/png;base64,")},
+            {"type": "text", "text": "The page changed"},
+            {"type": "image", "mimeType": "image/png", "data": after},
+            {"type": "audio", "mimeType": "audio/wav", "data": BASE64_STANDARD.encode(core_test_support::pcm16_wav(/*sample_count*/ 2400))},
+        ],
+    });
+    Mock::given(method("POST"))
+        .and(body_partial_json(
+            json!({"method": "tools/call", "params": {"name": "compare_pages"}}),
+        ))
+        .respond_with(move |request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("valid MCP request");
+            ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0", "id": body["id"], "result": result,
+            }))
+        })
+        .with_priority(/*priority*/ 1)
+        .mount(&mcp)
+        .await;
+    let servers = serde_json::from_value(json!({
+        "pages": {
+            "url": format!("{}/api/codex/ps/mcp", mcp.uri()),
+            "environment_id": remote_aware_environment_id(),
+        }
+    }))?;
+    let fixture = test_codex()
+        .with_model_info_override("gpt-6-astra", |model| {
+            model.tool_mode = Some(ToolMode::Direct);
+            model.use_responses_lite = false;
+            model.input_modalities = vec![
+                InputModality::Text,
+                InputModality::Image,
+                InputModality::Audio,
+            ];
+        })
+        .with_config(move |config| {
+            config
+                .mcp_servers
+                .set(servers)
+                .expect("page comparison server");
+            if mixed_output_enabled {
+                config
+                    .features
+                    .enable(Feature::McpDirectCallMixedOutput)
+                    .expect("enable mixed MCP output");
+            }
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    wait_for_mcp_server(&fixture.codex, "pages").await?;
+    let mock = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(vec![
+                responses::ev_function_call_with_namespace(
+                    "compare",
+                    "mcp__pages",
+                    "compare_pages",
+                    "{}",
+                ),
+                responses::ev_completed("call"),
+            ]),
+            responses::sse(vec![
+                responses::ev_assistant_message("summary", "The page changed."),
+                responses::ev_completed("done"),
+            ]),
+            responses::sse_completed("follow-up"),
+        ],
+    )
+    .await;
+    fixture
+        .submit_turn("Compare the two versions of the page.")
+        .await?;
+    fixture.submit_turn("What changed?").await?;
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    let output = requests[1].function_call_output("compare");
+    assert_eq!(requests[2].function_call_output("compare"), output);
+    // The snapshot labels both images the same, so also check their order.
+    if mixed_output_enabled {
+        assert_eq!(output["output"][2]["image_url"], OPENAI_PNG);
+        assert_eq!(
+            output["output"][4]["image_url"],
+            format!("data:image/png;base64,{after}")
+        );
+    }
+    insta::assert_snapshot!(
+        snapshot_name,
+        context_snapshot::format_labeled_requests_snapshot(
+            "Direct MCP page comparison with JSON, before and after images, text, and audio.",
+            &[
+                ("Initial request", &requests[0]),
+                ("Tool result", &requests[1]),
+                ("Follow-up turn", &requests[2]),
+            ],
+            &ContextSnapshotOptions::default().rewrite_known_segments(),
+        )
     );
     Ok(())
 }
@@ -1900,8 +2028,26 @@ async fn startup_prewarm_connects_before_delayed_mcp_tools_then_reuses_socket(
         responses::ev_completed("turn-1"),
     ];
     let turn_during_discovery = scenario == PrewarmMcpScenario::TurnDuringDiscovery;
-    let mut claimed =
-        turn_during_discovery.then(|| NamedTraceEvents::subscribe("codex.startup_prewarm.claimed"));
+    // Only a real turn invokes this callback, under the catalog lock and before
+    // waiting for the delayed MCP server to finish starting.
+    #[derive(Default)]
+    struct ForegroundStep(tokio::sync::Notify);
+
+    impl codex_extension_api::TurnLifecycleContributor for ForegroundStep {
+        fn refresh_catalog_for_step<'a>(
+            &'a self,
+            _: codex_extension_api::CatalogRefreshInput<'a>,
+        ) -> codex_extension_api::ExtensionFuture<'a, bool> {
+            Box::pin(async move {
+                self.0.notify_one();
+                false
+            })
+        }
+    }
+
+    let foreground = Arc::new(ForegroundStep::default());
+    let mut extensions = codex_extension_api::ExtensionRegistryBuilder::new();
+    extensions.turn_lifecycle_contributor(foreground.clone());
     let requests = if turn_during_discovery {
         vec![turn_events]
     } else {
@@ -1917,6 +2063,7 @@ async fn startup_prewarm_connects_before_delayed_mcp_tools_then_reuses_socket(
     let command = stdio_server_bin()?;
     let service_tier = ServiceTier::Fast.request_value();
     let fixture = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
         .with_model("gpt-5.4")
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_model_info_override("gpt-5.4", move |model| {
@@ -1981,9 +2128,11 @@ async fn startup_prewarm_connects_before_delayed_mcp_tools_then_reuses_socket(
             "the eager socket must close before MCP discovery is released"
         );
     }
-    if let Some(claimed) = &mut claimed {
+    if turn_during_discovery {
         fixture.start_text_turn("hello").await?;
-        claimed.next().await?;
+        tokio::time::timeout(Duration::from_secs(5), foreground.0.notified())
+            .await
+            .context("the first turn should start its own capture while MCP startup is blocked")?;
     }
     std::fs::write(
         fixture.workspace_path("allow-prewarm-mcp-initialize"),
@@ -2153,7 +2302,7 @@ async fn interrupt_during_mcp_startup_preserves_user_input_in_history(
     };
     content.push(UserInput::Image {
         image: ImageReference::Inline {
-            image_url: OPENAI_PNG.to_string(),
+            image_url: Arc::from(OPENAI_PNG),
         },
         detail: Some(ImageDetail::High),
     });
@@ -2226,7 +2375,7 @@ async fn interrupt_during_mcp_startup_preserves_user_input_in_history(
     assert!(
         content.contains(&ContentItem::InputImage {
             image: ImageReference::Inline {
-                image_url: OPENAI_PNG.to_string()
+                image_url: Arc::from(OPENAI_PNG)
             },
             detail: Some(ImageDetail::Original),
         }),
@@ -3293,6 +3442,85 @@ async fn stdio_encrypted_content_responses_round_trip() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_executor_reply_fails_only_that_call() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = start_mock_server().await;
+    // Always exercise executor stdio, even when the test runner defaults to local stdio.
+    let executor = core_test_support::exec_server::ExecServerProcess::start().await?;
+    let command = stdio_server_bin()?;
+    let dir = tempdir()?;
+    let starts = dir.path().join("process-starts");
+    let env = HashMap::from([
+        ("MCP_TEST_OVERSIZED_INVALID_IMAGE".into(), "1".into()),
+        (
+            "MCP_TEST_PROCESS_START_LOG".into(),
+            starts.to_string_lossy().into_owned(),
+        ),
+    ]);
+    let test = test_codex()
+        .with_exec_server_url(&executor.websocket_url)
+        .with_config(move |config| {
+            insert_mcp_server(
+                config,
+                "probe",
+                stdio_transport(command, Some(env), Vec::new()),
+                TestMcpServerOptions {
+                    environment_id: REMOTE_MCP_ENVIRONMENT.into(),
+                    ..Default::default()
+                },
+            );
+        })
+        .with_model_info_override("gpt-5.5", |model| {
+            model.tool_mode = Some(ToolMode::Direct);
+            model.supports_search_tool = false;
+            model.use_responses_lite = false;
+        })
+        .build(&server)
+        .await?;
+    wait_for_mcp_server(&test.codex, "probe").await?;
+    let initial_starts = fs::read_to_string(&starts)?;
+
+    let call = |id, tool, args| {
+        responses::sse(vec![
+            responses::ev_response_created(id),
+            responses::ev_function_call_with_namespace(id, "mcp__probe", tool, args),
+            responses::ev_completed(id),
+        ])
+    };
+    let model = responses::mount_sse_sequence(
+        &server,
+        vec![
+            call(
+                "large",
+                "image_scenario",
+                r#"{"scenario":"invalid_image_bytes_then_image"}"#,
+            ),
+            call("small", "echo", r#"{"message":"still here"}"#),
+            responses::sse_completed("done"),
+        ],
+    )
+    .await;
+    test.submit_text_turn("Show the image, then check the connection.")
+        .await?;
+
+    let requests = model.requests();
+    let [_, after_image, after_echo] = requests.as_slice() else {
+        anyhow::bail!("expected one model request per tool result");
+    };
+    let error = after_image.function_call_output("large")["output"].to_string();
+    assert!(error.contains("exceeded 8 MiB"), "{error}");
+    assert!(error.contains("may already have completed"), "{error}");
+    let echo = after_echo
+        .function_call_output_text("small")
+        .expect("echo output");
+    let output: Value = serde_json::from_str(split_wall_time_wrapped_output(&echo))?;
+    assert_eq!(output["echo"], "ECHOING: still here");
+    assert_eq!(fs::read_to_string(starts)?, initial_starts);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[serial(mcp_test_value)]
 async fn stdio_image_responses_round_trip() -> anyhow::Result<()> {
@@ -3723,7 +3951,9 @@ async fn stdio_image_responses_are_sanitized_for_text_only_model() -> anyhow::Re
                 multi_agent_tools_in_code_mode: None,
                 code_mode_all_tools_schema: None,
                 compress_skill_paths: None,
+                model_etag: None,
                 pathless_host_skills: None,
+                injected_additional_context_keys: None,
             }],
         },
     )

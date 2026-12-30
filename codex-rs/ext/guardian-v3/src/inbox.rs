@@ -1,6 +1,5 @@
-//! Each acting agent's reviewer owns its channel subscriptions and inbox of post IDs.
-//! Each committed channel post reaches its current subscribers once per original.
-//! Replacement model conversations replay the inbox with their own admission cursor.
+//! Resolve subscribers once per original. Both reviewer modes retain post IDs
+//! in source order and fetch text as the subscriber when admitting evidence.
 
 use crate::EvidenceCursor;
 use crate::EvidenceId;
@@ -21,6 +20,7 @@ use codex_message_board::SubscriptionChange;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
+use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::TruncationPolicy;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -30,6 +30,8 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
 use std::sync::Weak;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -93,6 +95,7 @@ impl LiveDelivery {
             id: Uuid::now_v7(),
             delivery: Arc::clone(self),
             actor,
+            post_count: Default::default(),
             state: Mutex::new(Some(InboxState::default())),
         })
     }
@@ -138,8 +141,15 @@ impl LiveDelivery {
             .flat_map(HashMap::values)
             .filter_map(Weak::upgrade)
             .collect();
-        for inbox in inboxes {
-            inbox.enqueue(id, post.message_id)?;
+        if !inboxes.is_empty() {
+            let entry = Arc::new(InboxPost {
+                ordinal: id.ordinal,
+                message_id: post.message_id,
+                channel_name: post.channel_name,
+            });
+            for inbox in inboxes {
+                inbox.record_post(&entry)?;
+            }
         }
         published.post_ids.insert(post.message_id);
         Ok(())
@@ -150,6 +160,7 @@ pub(super) struct ActorInbox {
     id: Uuid,
     pub(super) delivery: Arc<LiveDelivery>,
     pub(super) actor: ThreadId,
+    pub(super) post_count: Arc<AtomicU64>,
     // None once the owning ActorReviewer has shut down.
     state: Mutex<Option<InboxState>>,
 }
@@ -157,7 +168,23 @@ pub(super) struct ActorInbox {
 #[derive(Default)]
 struct InboxState {
     channels: BTreeSet<String>,
-    posts: Vec<(u64, Uuid)>,
+    posts: Vec<Arc<InboxPost>>,
+}
+
+pub(super) struct InboxPost {
+    ordinal: u64,
+    pub(super) message_id: Uuid,
+    pub(super) channel_name: String,
+}
+
+impl InboxPost {
+    pub(super) fn evidence(
+        &self,
+        text: &str,
+        policy: TruncationPolicy,
+    ) -> anyhow::Result<ResponseItem> {
+        evidence_item(self.ordinal, self.message_id, text, policy)
+    }
 }
 
 impl Drop for ActorInbox {
@@ -180,22 +207,23 @@ impl ActorInbox {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn enqueue(&self, id: EvidenceId, post: Uuid) -> anyhow::Result<()> {
+    fn record_post(&self, post: &Arc<InboxPost>) -> anyhow::Result<()> {
         let mut state = self.state();
         let Some(state) = state.as_mut() else {
             return Ok(());
         };
-        if let Some(&(last, _)) = state.posts.last() {
+        if let Some(last) = state.posts.last() {
             // Another subscribed channel may already have delivered this original.
-            if last == id.ordinal {
+            if last.ordinal == post.ordinal {
                 return Ok(());
             }
             ensure!(
-                last < id.ordinal,
+                last.ordinal < post.ordinal,
                 "Guardian inbox received evidence out of source order"
             );
         }
-        state.posts.push((id.ordinal, post));
+        self.post_count.fetch_add(1, Ordering::Relaxed);
+        state.posts.push(Arc::clone(post));
         Ok(())
     }
 
@@ -258,7 +286,13 @@ impl ActorInbox {
     pub(super) fn queued_posts(&self) -> Vec<(u64, Uuid)> {
         self.state()
             .as_ref()
-            .map(|state| state.posts.clone())
+            .map(|state| {
+                state
+                    .posts
+                    .iter()
+                    .map(|post| (post.ordinal, post.message_id))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -266,14 +300,14 @@ impl ActorInbox {
         self.state().as_ref().map_or(0, |state| state.posts.len())
     }
 
-    /// Read a finite range. The reservation advances its cursor only after input admission.
+    /// Read a finite range. Each conversation advances its cursor only after input admission.
     pub(super) async fn read_posts(
         &self,
         actor: ThreadId,
         board: &dyn AgentMessageBoard,
         range: std::ops::Range<usize>,
-        policy: TruncationPolicy,
         window: usize,
+        render: impl Fn(&InboxPost, &str) -> anyhow::Result<ResponseItem>,
     ) -> anyhow::Result<OptionalReviewInputs> {
         ensure!(
             actor == self.actor
@@ -285,7 +319,6 @@ impl ActorInbox {
             range.start <= range.end && range.end <= self.len(),
             "invalid Guardian inbox cursor"
         );
-        // Bound reads by the full window. Guardian budgets the action and history later.
         let mut remaining = window;
         let mut inputs = OptionalReviewInputs::default();
         let page_size = PageRequest::default().limit.get() as usize;
@@ -297,14 +330,14 @@ impl ActorInbox {
                 .ok_or(CodexErr::ThreadNotFound(self.actor))?
                 .posts[start..end]
                 .to_vec();
-            let ids: Vec<_> = positions.iter().map(|(_, id)| *id).collect();
+            let ids: Vec<_> = positions.iter().map(|post| post.message_id).collect();
             let texts = board.read_post_texts_by_id(actor, &ids).await?;
             ensure!(
                 texts.len() == positions.len(),
                 "board returned an incomplete evidence page"
             );
-            for ((ordinal, message_id), text) in positions.into_iter().zip(texts) {
-                let item = evidence_item(ordinal, message_id, &text, policy)?;
+            for (post, text) in positions.iter().zip(texts) {
+                let item = render(post, &text)?;
                 let cost = review_input_tokens(&item);
                 if cost > remaining {
                     inputs.has_more = true;

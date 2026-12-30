@@ -1,3 +1,4 @@
+use codex_core::CompositePluginProvider;
 use codex_protocol::protocol::TurnEnvironmentRequest;
 use codex_protocol::protocol::TurnEnvironmentRequests;
 use std::future::Future;
@@ -925,6 +926,18 @@ impl TestCodexBuilder {
                 &mut extensions,
                 manager.clone(),
             );
+            // Existing board lifecycle fixtures install their own shadow host.
+            if config.features.enabled(Feature::GuardianV3Shadow)
+                && config
+                    .guardian_v3
+                    .as_ref()
+                    .is_some_and(|settings| settings.shadow_variant_split.is_some())
+            {
+                let host = manager.clone();
+                codex_guardian_v3::install_shadow(&mut extensions, manager.clone(), move |root| {
+                    codex_agent_message_board_host::local_board_host(host.clone(), root)
+                });
+            }
             if config.features.enabled(Feature::GuardianV2) {
                 codex_guardian_v2::install(&mut extensions, auth_manager.clone(), manager.clone());
             } else {
@@ -934,6 +947,7 @@ impl TestCodexBuilder {
                 &config,
                 startup,
                 self.apps_tools_cache.clone(),
+                Arc::new(CompositePluginProvider::local_and_remote()),
                 SessionSource::Exec,
                 Arc::clone(&environment_manager),
                 Arc::new(extensions.build()),

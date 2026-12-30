@@ -37,6 +37,7 @@ use crate::tools::handlers::ViewImageHandler;
 use crate::tools::handlers::WaitForEnvironmentHandler;
 use crate::tools::handlers::WriteStdinHandler;
 use crate::tools::handlers::extension_tools::ExtensionToolAdapter;
+use crate::tools::handlers::get_additional_context::GetAdditionalContext;
 use crate::tools::handlers::list_agent_models::ListAgentModelsHandler;
 use crate::tools::handlers::mcp_resource_spec::DEFERRED_MCP_RESOURCE_TOOLS;
 use crate::tools::handlers::mcp_resource_spec::MCP_RESOURCE_NAMESPACE;
@@ -377,6 +378,21 @@ fn apply_mcp_tool_exposure_policy(
         }
     }
 
+    apply_mcp_exposures(
+        turn_context,
+        model_info,
+        &omitted_exposures_by_tool,
+        registry,
+    );
+}
+
+fn apply_mcp_exposures(
+    turn_context: &TurnContext,
+    model_info: &ModelInfo,
+    omitted_exposures_by_tool: &HashMap<ToolName, ToolExposures>,
+    registry: &mut ToolRegistry,
+) {
+    let strict = code_mode_only_strict_3p_tools(turn_context, model_info);
     let search_enabled = tool_search_enabled(model_info, registry);
     let mode = effective_tool_mode(turn_context, model_info);
     let can_exec = exec_enabled(mode, registry);
@@ -385,6 +401,13 @@ fn apply_mcp_tool_exposure_policy(
         let Some(omitted_exposures) = omitted_exposures_by_tool.get(&tool_name) else {
             continue;
         };
+        // Registration marks aggregate overflow model-only. Preserve the
+        // original catalog when top-level MCP search is unavailable.
+        let native_only = tool.exposure == ToolExposure::DeferredModelOnly;
+        if native_only && (mode == ToolMode::CodeModeOnly || !search_enabled) {
+            tool.exposure = ToolExposure::Hidden;
+            continue;
+        }
         if strict {
             // Ignore MCP/app omit_tools_from; eligible tools must stay deferred in exec.
             // Log conflicts without adding a warning to the model's prompt.
@@ -407,6 +430,12 @@ fn apply_mcp_tool_exposure_policy(
                 .contains(namespace)
         }) {
             exposures = exposures.difference(ToolExposures::DEFERRED | ToolExposures::CODE_MODE);
+        }
+
+        if native_only {
+            // Overflow may be searchable, but must never displace an admitted
+            // tool in the direct or Code Mode catalog.
+            exposures &= ToolExposures::DEFERRED;
         }
 
         // The deferred namespace list skips `functions`, but Code Mode can still
@@ -1489,7 +1518,7 @@ fn standalone_web_search_enabled(turn_context: &TurnContext, model_info: &ModelI
 
 fn tool_environment_mode(environments: &TurnEnvironmentSnapshot) -> ToolEnvironmentMode {
     // Keep environment selectors stable as selected attachments change readiness.
-    ToolEnvironmentMode::from_count(environments.environments.len())
+    ToolEnvironmentMode::from_count(environments.registrations().len())
 }
 
 fn should_include_windows_shell_guidance(environments: &TurnEnvironmentSnapshot) -> bool {
@@ -1588,6 +1617,17 @@ fn add_mcp_resource_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
                 namespace,
                 messages.and_then(|messages| messages.read_mcp_resource.as_ref()),
                 include_environment_id,
+                context
+                    .turn_context
+                    .config
+                    .features
+                    .enabled(Feature::AppsResourceLinks)
+                    && context
+                        .mcp
+                        .config()
+                        .mcp_server_catalog
+                        .server_by_name(CODEX_APPS_MCP_SERVER_NAME)
+                        .is_some(),
             )),
         ];
         for handler in handlers {
@@ -1621,6 +1661,7 @@ fn add_core_utility_tools(
         registry.add(WaitForEnvironmentHandler::new(
             context.wait_for_environment_tool_config.map(Arc::as_ref),
             id_only_context,
+            context.environments.status_mode,
         ));
     }
 
@@ -1699,6 +1740,23 @@ fn add_core_utility_tools(
             ),
             exposure,
         );
+    }
+
+    if features.enabled(Feature::AdditionalContextGetter)
+        && !crate::guardian::is_basic_session_source(&turn_context.session_source)
+    {
+        let code_mode = GetAdditionalContext::CodeMode;
+        let exposure = context.exposure_when_discoverable(registry, &code_mode.tool_name());
+        let handler = if exposure == ToolExposure::Deferred {
+            code_mode
+        } else {
+            GetAdditionalContext::NativeSearch
+        };
+        let exposure =
+            tool_exposure_with_namespace_override(turn_context, handler.tool_name(), exposure);
+        if exposure.is_deferred() {
+            registry.add_with_exposure(handler, exposure);
+        }
     }
 
     if features.enabled(Feature::RequestPermissionsTool) {
@@ -1827,7 +1885,10 @@ fn add_core_utility_tools(
 #[instrument(level = "trace", skip_all)]
 fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut ToolRegistry) {
     let turn_context = context.turn_context;
-    if collab_tools_enabled(turn_context, context.model_info) {
+    let native_tools = collab_tools_enabled(turn_context, context.model_info);
+    let can_spawn_v2 = multi_agent_v2_enabled(turn_context)
+        && model_allows_delegation(turn_context, context.model_info);
+    if native_tools || can_spawn_v2 {
         let lookup_enabled = turn_context
             .config
             .features
@@ -1894,23 +1955,35 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
             } else {
                 NativeReview::Disabled
             };
-            if model_allows_delegation(turn_context, context.model_info) {
-                let agent_type_description =
-                    agent_type_description(turn_context, context.default_agent_type_description);
-                let hide_spawn_agent_metadata =
-                    turn_context.config.multi_agent_v2.hide_spawn_agent_metadata;
+            if can_spawn_v2 {
+                let spawn_allowed = if native_tools {
+                    context.tool_policy.allows(&ToolName::new(
+                        tool_namespace.map(str::to_owned),
+                        "spawn_agent",
+                    ))
+                } else {
+                    context.mcp.tools().iter().any(|tool| {
+                        tool.tool.name == "spawn_agent"
+                            && context.tool_policy.allows(&tool.canonical_tool_name())
+                    })
+                };
                 if lookup_enabled
                     && turn_context
                         .config
                         .multi_agent_v2
                         .expose_spawn_agent_model_overrides
-                    && context.tool_policy.allows(&ToolName::new(
-                        tool_namespace.map(str::to_owned),
-                        "spawn_agent",
-                    ))
+                    && spawn_allowed
                 {
                     registry.add_with_exposure(ListAgentModelsHandler, exposure);
                 }
+                // Hosted spawns share the model catalog but supply their own agent tools.
+                if !native_tools {
+                    return;
+                }
+                let agent_type_description =
+                    agent_type_description(turn_context, context.default_agent_type_description);
+                let hide_spawn_agent_metadata =
+                    turn_context.config.multi_agent_v2.hide_spawn_agent_metadata;
                 let spawn = multi_agent_v2_handler(
                     SpawnAgentHandlerV2::new(
                         SpawnAgentToolOptions {

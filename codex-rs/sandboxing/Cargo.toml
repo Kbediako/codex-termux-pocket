@@ -35,6 +35,7 @@ which = { workspace = true }
 codex-statsig = { workspace = true }
 once_cell = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process"] }
 
 [target.'cfg(unix)'.dependencies]
 codex-shell-command = { workspace = true }
@@ -43,6 +44,7 @@ codex-shell-command = { workspace = true }
 codex-otel = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+codex-install-context = { workspace = true }
 codex-utils-home-dir = { workspace = true }
 
 [dev-dependencies]

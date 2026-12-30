@@ -4,10 +4,13 @@
 
 use super::App;
 use super::agents_overview::AGENTS_OVERVIEW_VIEW_ID;
+use super::agents_overview::CLOUD_ARCHIVE_LOGIN_TIMEOUT;
 use super::agents_overview_discovery::is_overview_root;
 use super::agents_overview_pins::PinError;
 use super::agents_overview_pins::PinTarget;
 use super::agents_overview_pins::save_device_pin;
+use super::backend_sessions::BackendSessions;
+use super::backend_sessions::SessionSlot;
 use crate::app_event::AgentsOverviewAction;
 use crate::app_event::AppEvent;
 use crate::app_event::OverviewRemoval;
@@ -41,6 +44,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use tokio_stream::Stream;
 use tokio_stream::StreamExt;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub(super) const ACTION_VIEW_ID: &str = "agents-overview-action";
@@ -68,6 +72,7 @@ pub(super) async fn run_lifecycle_modal<T>(
     operation: impl Future<Output = T>,
     events: impl Stream<Item = tui::TuiEvent> + Unpin,
 ) -> color_eyre::Result<T> {
+    app.cancel_cloud_selection();
     let screen_size = tui.prepare_draw_size()?;
     app.handle_draw_pre_render(tui, screen_size)?;
     app.render_chat_widget_frame(tui, screen_size)?;
@@ -88,8 +93,10 @@ pub(super) async fn run_lifecycle_modal<T>(
                     .is_some();
                 match event {
                     tui::TuiEvent::Key(key) if dashboard_active => {
-                        let key = app.resolve_key_layout(tui, key);
-                        if let Some(key) = app.route_key_chord_event(tui, key) {
+                        let (key, base_command_copy) = app.resolve_key_layout(tui, key);
+                        if let Some(key) =
+                            app.route_key_chord_event_with_copy(tui, key, base_command_copy)
+                        {
                             if dock_owns_input {
                                 if let Some(view) = &mut app.agents_overview.workspace.view {
                                     super::conversation_workspace::dispatch_docked_key(
@@ -128,7 +135,31 @@ pub(super) async fn run_lifecycle_modal<T>(
     Ok(result)
 }
 
+const ARCHIVE_SIGN_IN_ERROR: &str =
+    "Could not verify Cloud sign-in. Sign in again and reopen Codex.";
+
 impl App {
+    /// Archive through the row's connection without switching the displayed conversation.
+    pub(super) async fn overview_archive_session(
+        &mut self,
+        backends: &BackendSessions,
+        id: ThreadId,
+    ) -> Result<SessionSlot, &'static str> {
+        let unavailable = "Reconnect to this task before archiving it.";
+        let registry = &self.backend_registry;
+        let owner = registry.owner(id).ok_or(unavailable)?;
+        let slot = backends.listening_slot(owner).ok_or(unavailable)?;
+        self.check_thread_owner(owner.thread(id))
+            .map_err(|_| unavailable)?;
+        registry.request_handle(owner).ok_or(unavailable)?;
+        if self.agents_overview.cloud_rows.sign_in_required(owner) {
+            return Err(ARCHIVE_SIGN_IN_ERROR);
+        }
+        self.cancel_cloud_inventory_refresh(backends.session_at(slot))
+            .await;
+        Ok(slot)
+    }
+
     pub(super) fn toggle_agents_overview_pin<F: Future<Output = bool> + Send + 'static>(
         &mut self,
         thread_id: ThreadId,
@@ -227,6 +258,9 @@ impl App {
         pinned: bool,
         result: Result<PinTarget, PinError>,
     ) {
+        if matches!(result, Err(PinError::SignIn)) {
+            self.cloud_account_access_lost(backend_id);
+        }
         let Some((_, owner)) = self
             .agents_overview
             .pending_pin_change
@@ -303,7 +337,10 @@ impl App {
             .unwrap_or("Untitled task");
         let (title, description, label) = match action {
             AgentsOverviewAction::Archive
-                if self.app_server_target == crate::AppServerTarget::Cloud =>
+                if self
+                    .backend_registry
+                    .owner(thread_id)
+                    .is_some_and(|owner| self.backend_registry.is_cloud(owner)) =>
             {
                 (
                     format!("Archive “{name}”?"),
@@ -345,16 +382,23 @@ impl App {
                     ..Default::default()
                 },
             ],
+            allow_input_when_disconnected: action == AgentsOverviewAction::Archive,
             ..SelectionViewParams::confirmation()
         });
     }
 
     pub(super) fn known_thread_subtree(&self, thread_id: ThreadId) -> HashSet<ThreadId> {
+        let owner = self.backend_registry.owner(thread_id);
         let mut removed = HashSet::from([thread_id]);
         loop {
             let previous_len = removed.len();
             for (id, thread) in &self.threads.overview.threads {
                 let Some(thread) = thread else { continue };
+                if let (Some(owner), Some(child)) = (owner, self.backend_registry.owner(*id))
+                    && owner != child
+                {
+                    continue;
+                }
                 let parent = thread
                     .parent_thread_id
                     .as_deref()
@@ -379,12 +423,15 @@ impl App {
         removed
     }
 
-    pub(super) async fn run_agents_overview_action(
+    pub(super) async fn run_agents_overview_action_with_login<
+        F: Future<Output = bool> + Send + 'static,
+    >(
         &mut self,
         tui: &mut tui::Tui,
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
         action: AgentsOverviewAction,
+        verify: impl FnOnce(CloudRequestHandle) -> F + Send + 'static,
     ) -> color_eyre::Result<()> {
         let key = app_server.backend_id().thread(thread_id);
         let overview = &self.threads.overview;
@@ -397,9 +444,12 @@ impl App {
             || app_server.thread_params_mode()
                 != crate::app_server_session::ThreadParamsMode::Cloud;
         // The overview may lack intermediate ancestors, or even the primary's metadata.
-        let mut removes_primary = self.root_thread_id() == Some(thread_id);
+        let root_thread_id = self
+            .task_root
+            .filter(|root| root.backend_id == app_server.backend_id())
+            .map(|root| root.thread_id);
+        let mut removes_primary = root_thread_id == Some(thread_id);
         let mut attempted = false;
-        let root_thread_id = self.root_thread_id();
         let check_ancestry = archive && removes_subtree;
         let targets = if check_ancestry {
             self.known_thread_subtree(thread_id)
@@ -427,7 +477,14 @@ impl App {
             .filter(|id| archive && self.check_thread_owner(key.backend_id.thread(*id)).is_ok());
         let voice = owner.map(|id| (id, self.cloud_title_shutdown.subscribe()));
         let tx = self.saved_openings.tx.clone();
-        let mut stop = owner == Some(thread_id) && self.take_voice_stop().is_some();
+        let voice_tx = if removes_subtree {
+            tx.clone()
+        } else {
+            self.saved_openings.voice_tx.clone()
+        };
+        // A Cloud archive must verify the login before stopping even the selected task's call.
+        let mut stop =
+            removes_subtree && owner == Some(thread_id) && self.take_voice_stop().is_some();
         let voice_result = if !archive {
             self.repaint_agents_overview();
             self.stop_voice_for_removed_thread(app_server, thread_id)
@@ -435,21 +492,45 @@ impl App {
         } else {
             Ok(())
         };
+        let revoked = self
+            .agents_overview
+            .cloud_rows
+            .login_revocation(key.backend_id);
+        let verify_by = tokio::time::Instant::now() + CLOUD_ARCHIVE_LOGIN_TIMEOUT;
         let operation = async move |app_server: &mut AppServerSession| {
             let result = async {
                 voice_result?;
-                if let Some((owner, mut shutdown)) = voice {
-                    if owner != thread_id && removes_subtree {
-                        let thread = app_server.thread_read(owner, /*include_turns*/ false).await?;
-                        if thread.session_id == thread_id.to_string() {
-                            removes_primary |= root_thread_id == Some(owner);
-                            let (ready, reset) = tokio::sync::oneshot::channel();
-                            tx.send(AppEvent::ResetRemovedVoice(key, owner, ready));
-                            stop = tokio::select! { biased; r = reset => r.unwrap_or_default(), _ = shutdown.changed() => false };
-                        }
+                // Check in the queued job so a slow keyring never holds up another row.
+                let login_revoked = || revoked.as_ref().is_some_and(CancellationToken::is_cancelled);
+                if archive
+                    && let AppServerRequestHandle::Cloud(cloud) = app_server.request_handle()
+                {
+                    let current = tokio::time::timeout_at(verify_by, verify(cloud))
+                        .await
+                        .unwrap_or(false);
+                    if !current || login_revoked() {
+                        return Err(CloudRecoverySignInChanged.into());
                     }
-                    if stop {
+                }
+                if let Some((owner, mut shutdown)) = voice {
+                    let reset_voice = if removes_subtree {
+                        owner != thread_id
+                            && app_server.thread_read(owner, /*include_turns*/ false).await?.session_id
+                                == thread_id.to_string()
+                    } else {
+                        owner == thread_id
+                    };
+                    if reset_voice {
+                        removes_primary |= root_thread_id == Some(owner);
+                        let (ready, reset) = tokio::sync::oneshot::channel();
+                        voice_tx.send(AppEvent::ResetRemovedVoice(key, owner, revoked.clone(), ready));
+                        stop = tokio::select! { biased; r = reset => r.unwrap_or_default(), _ = shutdown.changed() => false };
+                    }
+                    if stop && !login_revoked() {
                         Self::stop_thread_voice(app_server.request_handle(), owner).await;
+                    }
+                    if login_revoked() {
+                        return Err(CloudRecoverySignInChanged.into());
                     }
                 }
                 if removes_subtree
@@ -466,15 +547,24 @@ impl App {
                 if unchecked_primary.is_some() {
                     tx.send(AppEvent::ArchivePrimaryChecked(key, removes_primary));
                 }
-                attempted = true;
-                match action {
+                let result = match action {
                     AgentsOverviewAction::Archive => app_server.thread_archive(thread_id).await,
                     AgentsOverviewAction::Delete => {
                         app_server
                             .delete_thread_with_saved_side_chats(thread_id)
                             .await
                     }
+                };
+                // A rejected dispatch never touched the attachment.
+                if archive
+                    && let Err(err) = &result
+                    && let Some(TypedRequestError::Transport { source, .. }) = err.downcast_ref()
+                    && matches!(source.get_ref(), Some(e) if e.is::<CloudRecoverySignInChanged>())
+                {
+                    return Err(CloudRecoverySignInChanged.into());
                 }
+                attempted = true;
+                result
             }
             .await;
             let mut detach_primary = removes_primary && attempted;
@@ -512,6 +602,9 @@ impl App {
             self.queue_archive(key, targets, unchecked_primary, async move {
                 let (result, removal) = operation(&mut server).await;
                 let result = result.map_err(|mut err| {
+                    if err.is::<CloudRecoverySignInChanged>() {
+                        return ARCHIVE_SIGN_IN_ERROR.into();
+                    }
                     let Some(TypedRequestError::Server { source, .. }) = err.downcast_mut() else {
                         return "No valid response from the server.".into();
                     };
@@ -528,6 +621,11 @@ impl App {
                 (result, Some(removal))
             })
             .await;
+            if !removes_subtree
+                && let Some(pending) = self.threads.overview.pending_archives.get_mut(&key)
+            {
+                pending.preflight_by = verify_by;
+            }
             self.repaint_agents_overview();
             return Ok(());
         }
@@ -643,6 +741,7 @@ impl App {
                     dismiss_on_select: true,
                     ..Default::default()
                 }],
+                allow_input_when_disconnected: action == AgentsOverviewAction::Archive,
                 ..SelectionViewParams::picker()
             });
         }

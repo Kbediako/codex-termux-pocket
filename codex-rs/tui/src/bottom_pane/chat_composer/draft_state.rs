@@ -14,6 +14,7 @@ use crate::bottom_pane::textarea::TextArea;
 use crate::bottom_pane::textarea::TextAreaState;
 use crate::keymap::RuntimeKeymap;
 use crate::mention_codec;
+use crate::width::AmbiguousWidth;
 
 /// How to interpret command prefixes when importing an entire draft.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -106,6 +107,7 @@ pub(super) struct DraftState {
     pub(super) textarea: TextArea,
     pub(super) textarea_state: RefCell<TextAreaState>,
     pub(super) is_bash_mode: bool,
+    pub(super) implicit_image_paste: Option<tokio_util::sync::CancellationToken>,
     pub(super) pending_pastes: Vec<(String, String)>,
     pub(super) input_enabled: bool,
     pub(super) input_disabled_placeholder: Option<String>,
@@ -189,15 +191,13 @@ impl DraftState {
         }
     }
 
-    pub(super) fn new(keymap: RuntimeKeymap) -> Self {
+    pub(super) fn new(keymap: RuntimeKeymap, ambiguous_width: AmbiguousWidth) -> Self {
         Self {
             preview_started: None,
-            textarea: TextArea::with_keymap(
-                keymap,
-                crate::terminal_capabilities::ambiguous_width(),
-            ),
+            textarea: TextArea::with_keymap(keymap, ambiguous_width),
             textarea_state: RefCell::new(TextAreaState::default()),
             is_bash_mode: false,
+            implicit_image_paste: None,
             pending_pastes: Vec::new(),
             input_enabled: true,
             input_disabled_placeholder: None,

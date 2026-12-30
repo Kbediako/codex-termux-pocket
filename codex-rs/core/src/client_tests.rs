@@ -500,6 +500,50 @@ async fn client_setup_accepts_command_credential_refresh() {
     }
 }
 
+#[test_case::test_case(false; "http")]
+#[test_case::test_case(true; "websocket")]
+#[tokio::test]
+async fn saved_program_rejects_a_different_request_owner(websocket: bool) {
+    use crate::agent::helper_daybreak::turn::SavedProgramResolution;
+    use codex_protocol::turn_input::CyberAccessProgram;
+
+    let owner =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+            .auth_owner();
+    let prompt = Arc::new(Prompt {
+        cyber_access_program: Some(CyberAccessProgram::DaybreakBlue),
+        saved_program: Some(Arc::new(SavedProgramResolution::new(Ok(owner), "changed"))),
+        ..Default::default()
+    });
+    let (mut client, metadata) = websocket_prewarm_client("http://127.0.0.1:9");
+    let mut provider = client.state.provider.info().clone();
+    provider.supports_websockets = websocket;
+    provider.requires_openai_auth = true;
+    let other =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    Arc::get_mut(&mut client.state).unwrap().provider =
+        create_model_provider(provider, Some(other));
+    let error = client
+        .new_session()
+        .stream(
+            &prompt,
+            &test_model_info(),
+            &test_session_telemetry(),
+            /*effort*/ None,
+            codex_protocol::config_types::ReasoningSummary::None,
+            /*service_tier*/ None,
+            &metadata,
+            &InferenceTraceContext::disabled(),
+        )
+        .await
+        .err()
+        .expect("reject before sending the request");
+    assert!(
+        matches!(error.details(), CodexErrorDetails::TurnAborted),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn client_setup_rebuilds_chatgpt_refresh_but_rejects_account_switches() {
     for (user, workspace, expected_calls) in [
@@ -1052,6 +1096,21 @@ fn websocket_incremental_reuse_tracks_raw_result_metadata() -> anyhow::Result<()
         );
     }
     Ok(())
+}
+
+#[test]
+fn cyber_fallback_discards_server_lineage_and_sticky_routing() {
+    let client = test_model_client(SessionSource::Cli);
+    let mut session = client.new_session();
+    let (_sender, receiver) = tokio::sync::oneshot::channel();
+    session.websocket_session.last_response_rx = Some(receiver);
+    session.turn_state.token.set("source-only".into()).unwrap();
+
+    session.begin_model_fallback();
+
+    assert!(session.websocket_session.last_response_rx.is_none());
+    assert_eq!(session.turn_state.token.get(), None);
+    assert_eq!(session.turn_state.owner, client.auth_owner());
 }
 
 #[test]
@@ -2438,9 +2497,14 @@ async fn response_stream_records_last_model_feedback_ids() {
         .set_default();
 
     let api_stream = futures::stream::iter([
-        Ok(ResponseEvent::Created { response_id: None }),
+        Ok(ResponseEvent::Created {
+            response_id: None,
+            cyber_access_program: None,
+        }),
         Ok(ResponseEvent::Completed {
+            interrupted: false,
             response_id: "resp-123".to_string(),
+            cyber_access_program: None,
             token_usage: None,
             usage_metadata: None,
             reasoning_removals: None,
@@ -2660,7 +2724,10 @@ async fn dropped_backpressured_response_stream_traces_cancelled_partial_output()
     let backpressured_item_yielded = Arc::new(Notify::new());
     let mut events = VecDeque::new();
     for _ in 0..super::RESPONSE_STREAM_CHANNEL_CAPACITY {
-        events.push_back(ResponseEvent::Created { response_id: None });
+        events.push_back(ResponseEvent::Created {
+            response_id: None,
+            cyber_access_program: None,
+        });
     }
     events.push_back(ResponseEvent::OutputItemDone(output_message(
         "1",
@@ -3491,7 +3558,9 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
         .await?;
     tx_event
         .send(Ok(ResponseEvent::Completed {
+            interrupted: false,
             response_id: "response".into(),
+            cyber_access_program: None,
             token_usage: None,
             usage_metadata: None,
             reasoning_removals: None,

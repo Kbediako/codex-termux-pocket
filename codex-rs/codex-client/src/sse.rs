@@ -1,6 +1,6 @@
 use codex_http_client::ByteStream;
 use codex_http_client::StreamError;
-use eventsource_stream::Eventsource;
+use eventsource_stream2::Eventsource;
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio::time::Duration;

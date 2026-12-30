@@ -32,6 +32,8 @@ impl ChatWidget {
             }
             self.thread_stream_disconnected = false;
             self.pending_cloud_thread = None;
+            // Cold Cloud rows install their editor before the session is available.
+            self.bottom_pane.set_task_mentions_enabled(/*enabled*/ true);
             self.set_composer_restricted_input_mode(/*mode*/ None);
             if !self.has_cloud_task_submission() {
                 self.set_footer_hint_override(/*items*/ None);
@@ -54,11 +56,18 @@ impl ChatWidget {
     }
 
     pub(super) fn block_recovered_recall(&mut self) -> bool {
-        if self.thread_params_mode == crate::ThreadParamsMode::Cloud
-            && (self.input_queue.recovered_queue
+        let cloud_recovery = self.thread_params_mode == crate::ThreadParamsMode::Cloud
+            && (self.read_only_history
                 || self.input_queue.recovered_answers
-                || self.input_queue.has_unconfirmed_messages())
-            && !self.composer_is_empty()
+                || self.input_queue.has_unconfirmed_messages());
+        if !self.composer_is_empty()
+            && (self.input_queue.recovered_queue
+                || cloud_recovery
+                || self
+                    .input_queue
+                    .queued_user_messages
+                    .iter()
+                    .any(|message| message.protect_draft_on_recall))
         {
             self.add_warning_message(
                 "Save or clear your draft before editing a recovered message.".to_string(),
@@ -274,6 +283,12 @@ impl ChatWidget {
 
     pub(crate) fn pause_unavailable_thread(&mut self) {
         self.read_only_history = true;
+        // Displaced calls can still block native scrollback, including the disconnect error.
+        for call in self.transcript.mcp_calls.values() {
+            if let Some(group) = &call.group {
+                group.freeze_snapshot();
+            }
+        }
         self.sync_context_window_visibility();
         self.refresh_status_line();
         if let Some(questions) = &mut self.bottom_pane.questions {
@@ -284,6 +299,12 @@ impl ChatWidget {
         // Cached activity must not keep recovery commands blocked on an unavailable thread.
         self.review.is_review_mode = false;
         self.mcp_startup_status = None;
+        // The disconnected stream already blocks sending until a live attachment replaces it.
+        // A manual recovery hold would outlive that attachment, even after all receipts arrive.
+        self.input_queue.recovered_queue |= !self.thread_stream_disconnected
+            || self.is_read_only_view()
+            || self.has_queued_question_answer()
+            || (self.input_queue.user_turn_pending_start && self.safety_buffering_prompt.is_none());
         if self.input_queue.user_turn_pending_start
             && let Some(prompt) = self.safety_buffering_prompt.take()
         {
@@ -301,8 +322,13 @@ impl ChatWidget {
                 .push_front(UserMessageHistoryRecord::UserMessageText);
         }
         self.input_queue.user_turn_pending_start = false;
-        self.input_queue.recovered_queue = true;
         if self.thread_stream_disconnected {
+            for message in &mut self.input_queue.queued_user_messages {
+                message.protect_draft_on_recall = true;
+            }
+            for steer in &mut self.input_queue.pending_steers {
+                steer.needs_confirmation = true;
+            }
             self.flush_answer_stream_with_separator();
         }
         self.update_task_running_state();

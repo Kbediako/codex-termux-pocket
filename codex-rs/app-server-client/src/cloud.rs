@@ -16,6 +16,8 @@ use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadSetNameParams;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnStartParams;
+use codex_utils_path_uri::PathUri;
+use codex_utils_path_uri::RegisteredPath;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io;
@@ -39,6 +41,11 @@ pub(super) const MAX_RECOVERY_BACKOFF: Duration = Duration::from_secs(30);
 /// Unsupported operations must return an explicit error; they must not claim success.
 pub enum CloudOperation {
     Request(Box<ClientRequest>),
+    /// Allocate a child without selecting it or applying local launch settings.
+    ForkThread {
+        thread_id: String,
+        last_turn_id: Option<String>,
+    },
     /// Opens a provisional attachment and serves its initial history on a scoped channel.
     PrepareThreadResume {
         request_id: RequestId,
@@ -259,6 +266,7 @@ impl CloudStreamLosses {
 }
 
 pub struct CloudClient {
+    pub(super) stopping: tokio::sync::watch::Sender<bool>,
     pub(super) stream_losses: CloudStreamLosses,
     handle: CloudRequestHandle,
     events: mpsc::UnboundedReceiver<AppServerEvent>,
@@ -301,6 +309,7 @@ impl CloudClient {
         (
             Self {
                 stream_losses: CloudStreamLosses::default(),
+                stopping: Default::default(),
                 handle: CloudRequestHandle {
                     commands,
                     reconnect: Default::default(),
@@ -380,6 +389,7 @@ impl CloudClient {
     }
 
     pub(crate) async fn shutdown(self) -> io::Result<()> {
+        self.stopping.send_replace(true);
         tokio::time::timeout(
             crate::SHUTDOWN_TIMEOUT,
             self.handle.unit(CloudOperation::Shutdown),
@@ -409,9 +419,12 @@ impl CloudRequestHandle {
 
     pub(crate) async fn uploaded_skills(
         &self,
-    ) -> color_eyre::eyre::Result<Option<Vec<codex_core_plugins::remote::AccountSkill>>> {
+    ) -> color_eyre::eyre::Result<codex_core_plugins::remote::AccountSkillCatalog> {
         let Some(catalog) = &self.plugin_catalog else {
-            return Ok(Some(Vec::new()));
+            return Ok(codex_core_plugins::remote::AccountSkillCatalog {
+                linked: Some(Default::default()),
+                chatgpt: Some(Vec::new()),
+            });
         };
         catalog.uploaded_skills().await
     }
@@ -475,6 +488,44 @@ impl CloudRequestHandle {
             }
             .await,
         )
+    }
+
+    /// Read a page of referenced turns independently of the active chat. In particular,
+    /// a stalled item request must never delay the active chat's interrupt.
+    pub async fn read_native_thread_turns(
+        &self,
+        thread_id: &str,
+        cursor: Option<String>,
+        turn_limit: u32,
+        items_per_turn: u32,
+    ) -> color_eyre::Result<codex_app_server_protocol::TurnsPage> {
+        let client = self
+            .native
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Cloud history is unavailable"))?;
+        tokio::select! {
+            biased;
+            () = self.commands.closed() => Err(io::Error::other("Cloud backend closed").into()),
+            page = crate::cloud_backend::read_reference_turns(client, self, thread_id, cursor, turn_limit, items_per_turn) => page,
+        }
+    }
+
+    /// Fetch a user-selected file without occupying the conversation command queue.
+    pub async fn read_file_preview(
+        &self,
+        root: &RegisteredPath,
+        path: &PathUri,
+        max_bytes: usize,
+    ) -> color_eyre::Result<Vec<u8>> {
+        let client = self
+            .native
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Cloud file previews are unavailable"))?;
+        tokio::select! {
+            biased;
+            () = self.commands.closed() => Err(io::Error::other("Cloud backend closed").into()),
+            result = crate::cloud_backend::read_file(client, self, root, path, max_bytes) => result,
+        }
     }
 
     /// Read a bounded recent transcript without occupying the conversation command queue.
@@ -703,6 +754,18 @@ impl CloudRequestHandle {
         crate::decode_typed_response("cloud/submitUserMessage", response)
     }
 
+    pub async fn fork_thread(
+        &self,
+        thread_id: String,
+        last_turn_id: Option<String>,
+    ) -> Result<String, TypedRequestError> {
+        let operation = CloudOperation::ForkThread {
+            thread_id,
+            last_turn_id,
+        };
+        crate::decode_typed_response("thread/fork", self.send(operation).await)
+    }
+
     /// Keep these conversations subscribed across navigation and idle turns.
     /// Returns false if the serving login cannot be rechecked for an automatic attach.
     pub fn set_visible_threads(&self, ids: HashSet<String>) -> bool {
@@ -882,6 +945,7 @@ impl CloudRequestHandle {
         if let (Some(client), ClientRequest::FeedbackUpload { params, .. }) =
             (&self.native, &request)
         {
+            let params = &params.feedback;
             let consent = params
                 .tags
                 .as_ref()

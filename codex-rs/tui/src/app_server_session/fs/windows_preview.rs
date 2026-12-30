@@ -1,6 +1,7 @@
 //! One guarded Windows read per file tab. The UI can stop waiting before the
 //! server replies. Only the read worker can release its handles and slot.
 
+use super::AppServerFileSystem;
 use super::AppServerPath;
 use super::AppServerSession;
 use super::LocalFile;
@@ -44,26 +45,12 @@ impl WindowsPreview {
         self.tab.has_changed().is_ok() && self.slot.available_permits() != 0
     }
 
-    pub(crate) async fn read(
-        &self,
-        server: &AppServerSession,
+    pub(crate) async fn checked_workspace(
+        fs: &AppServerFileSystem,
         source: ThreadId,
         original: &AppServerPath,
         path: &PathUri,
-        file: Option<LocalFile>,
-    ) -> Result<Vec<u8>> {
-        color_eyre::eyre::ensure!(
-            !server.uses_remote_workspace()
-                && server.request_handle.platform_os() == Some("windows"),
-            PreviewUnavailable::Windows
-        );
-        let file = file.ok_or(PreviewError::Temporary)?;
-        color_eyre::eyre::ensure!(
-            file.size_bytes() <= MAX_SNAPSHOT_BYTES,
-            PreviewError::TooLarge
-        );
-        color_eyre::eyre::ensure!(file.viewer.is_some(), PreviewUnavailable::Binary);
-        let fs = server.file_system();
+    ) -> Result<PathUri> {
         let workspace = fs
             .preview_workspace(source)
             .await
@@ -75,6 +62,29 @@ impl WindowsPreview {
                 && same_document_path(&resolve_preview_path(original, &workspace)?, path),
             PreviewError::OutsideWorkspace
         );
+        Ok(workspace)
+    }
+
+    pub(crate) async fn read(
+        &self,
+        server: &AppServerSession,
+        source: ThreadId,
+        original: &AppServerPath,
+        path: &PathUri,
+        file: Option<LocalFile>,
+    ) -> Result<Vec<u8>> {
+        color_eyre::eyre::ensure!(
+            server.supports_local_windows_file_tabs(),
+            PreviewUnavailable::Windows
+        );
+        let file = file.ok_or(PreviewError::Temporary)?;
+        color_eyre::eyre::ensure!(
+            file.size_bytes() <= MAX_SNAPSHOT_BYTES,
+            PreviewError::TooLarge
+        );
+        color_eyre::eyre::ensure!(file.viewer.is_some(), PreviewUnavailable::Binary);
+        let fs = server.file_system();
+        let workspace = Self::checked_workspace(&fs, source, original, path).await?;
         color_eyre::eyre::ensure!(self.can_start(), PreviewError::Temporary);
         let handles = file
             .pin_text_preview(path)

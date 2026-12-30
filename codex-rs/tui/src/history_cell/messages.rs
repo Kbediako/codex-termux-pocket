@@ -15,13 +15,14 @@ use crate::wrapping::url_preserving_wrap_options;
 use crate::wrapping::word_wrap_line_with_source;
 pub(crate) use codex_utils_cli::sanitize_terminal_text as sanitize_user_text;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub(crate) struct UserHistoryCell {
     pub message: String,
     pub text_elements: Vec<TextElement>,
     pub local_image_paths: Vec<PathBuf>,
-    pub remote_image_urls: Vec<String>,
+    pub remote_image_urls: Vec<Arc<str>>,
     pub(crate) presentation: UserMessagePresentation,
 }
 
@@ -603,6 +604,7 @@ pub(crate) struct AgentMarkdownCell {
     /// Reply identity used for completion replacement and corrected copy ordering.
     pub(crate) interrupted_item: Option<(String, String)>,
     pub(crate) completed_item_id: Option<String>,
+    pub(crate) file_environment: Option<crate::terminal_hyperlinks::FileEnvironment>,
     pub(crate) phase: Option<codex_protocol::models::MessagePhase>,
     markdown_source: String,
     copy_source: Option<String>,
@@ -658,6 +660,7 @@ impl AgentMarkdownCell {
         Self {
             interrupted_item: None,
             completed_item_id: None,
+            file_environment: None,
             markdown_source,
             copy_source: None,
             phase: None,
@@ -669,8 +672,13 @@ impl AgentMarkdownCell {
         }
     }
 
-    pub(crate) fn with_completed_item(mut self, id: Option<String>) -> Self {
+    pub(crate) fn with_completed_item(
+        mut self,
+        id: Option<String>,
+        environment: Option<crate::terminal_hyperlinks::FileEnvironment>,
+    ) -> Self {
         self.completed_item_id = id;
+        self.file_environment = environment;
         self
     }
 
@@ -765,6 +773,7 @@ impl AgentMarkdownCell {
                 )
             };
             let mut lines = normalize_whitespace_only_hyperlink_lines(lines);
+            crate::terminal_hyperlinks::bind_file_environment(&mut lines, &self.file_environment);
             crate::terminal_hyperlinks::bidi::prepare_message(&mut lines);
             retained_reply(lines)
         };
@@ -883,7 +892,7 @@ pub(crate) fn new_user_prompt(
     message: String,
     text_elements: Vec<TextElement>,
     local_image_paths: Vec<PathBuf>,
-    remote_image_urls: Vec<String>,
+    remote_image_urls: Vec<Arc<str>>,
 ) -> UserHistoryCell {
     UserHistoryCell {
         message,

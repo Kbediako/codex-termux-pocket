@@ -5,6 +5,7 @@ use anyhow::Context;
 use board_host::PausedClockHost;
 use board_host::board_host;
 use codex_core::guardian_review::PreserveReviewWrites;
+use codex_core::guardian_review::ShadowVariant;
 use codex_core::guardian_review::review_input_tokens;
 use codex_history::CodexHarnessMetadata;
 use codex_history::HistoryInitialization;
@@ -39,7 +40,7 @@ use tokio::sync::Notify;
 mod board_host;
 
 #[tokio::test]
-async fn skips_partial_deliveries_and_advances_past_their_ordinals() -> anyhow::Result<()> {
+async fn advances_past_assistant_deliveries_without_routing_them() -> anyhow::Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
     let test = test_codex()
@@ -89,13 +90,8 @@ async fn skips_partial_deliveries_and_advances_past_their_ordinals() -> anyhow::
         .await?;
     history.flush_thread(root).await?;
     let routed = cursor.capture(history.as_ref()).await?;
-    let [next] = routed.records() else {
-        anyhow::bail!("expected only the complete delivery")
-    };
-    let skipped = first.cutoff().end_ordinal_exclusive;
-    assert_eq!(routed.skipped_incomplete_deliveries, [skipped]);
-    assert_eq!(next.id.ordinal, skipped + 1);
-    cursor.acknowledge(&routed, /*count*/ 1)?;
+    assert!(routed.records().is_empty());
+    cursor.acknowledge(&routed, /*count*/ 0)?;
     assert!(!cursor.capture(history.as_ref()).await?.source_advanced());
     test.codex.shutdown_and_wait().await?;
     Ok(())
@@ -414,6 +410,8 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     };
 
     append(/*ordinal*/ 1, &release, "before subscription").await?;
+    let post_count = || inbox.post_count.load(Ordering::Relaxed);
+    assert_eq!(post_count(), 0);
     subscribe(&inbox).await?;
     let large = "é".repeat(20_010);
     append(/*ordinal*/ 2, &release, &large).await?;
@@ -433,6 +431,7 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     subscribe(&root_inbox).await?;
     let revoke = async |channel: &str| append(/*ordinal*/ 3, channel, "stop the release").await;
     revoke(&release).await?;
+    assert_eq!(post_count(), 2);
     host.fail_clock.store(true, Ordering::SeqCst);
     assert!(revoke("audit").await.is_err());
     assert!(audit_only.queued_posts().is_empty());
@@ -455,6 +454,7 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     assert!(audit_only.queued_posts().is_empty());
     revoke("audit").await?;
     assert!(matches!(audit_only.queued_posts().as_slice(), [(3, _)]));
+    assert_eq!(post_count(), 2);
     assert_eq!(inbox.len(), 2);
     assert_eq!(root_inbox.len(), 0);
     assert_eq!(reloaded_inbox.len(), 0);
@@ -466,6 +466,7 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     assert!(host.notifications.lock().unwrap().is_empty());
 
     let policy = TruncationPolicy::Bytes(64 * 1024);
+    let render = |post: &crate::inbox::InboxPost, text: &str| post.evidence(text, policy);
     let first = json!({"id":{"ordinal":2}, "original":large});
     let next = json!({"id":{"ordinal":3}, "original":"stop the release"});
     let expected = |source| {
@@ -478,13 +479,13 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     let replay = [expected(first)?, expected(next)?];
     let first_cost = review_input_tokens(&replay[0]);
     let partial = inbox
-        .read_posts(subscriber, &reader, 0..inbox.len(), policy, first_cost)
+        .read_posts(subscriber, &reader, 0..inbox.len(), first_cost, render)
         .await?;
     assert!(partial.has_more);
     assert_eq!(partial.items, &replay[..1]);
     for range in [0..through, through..inbox.len(), 0..inbox.len()] {
         let inputs = inbox
-            .read_posts(subscriber, &reader, range.clone(), policy, usize::MAX)
+            .read_posts(subscriber, &reader, range.clone(), usize::MAX, render)
             .await?;
         assert!(!inputs.has_more);
         assert_eq!(inputs.items, &replay[range]);
@@ -569,12 +570,14 @@ fn inbox_trims_only_the_largest_serialized_text_in_tool_calls_and_results() -> a
     Ok(())
 }
 
-#[test_case::test_case(None; "capture_failure_and_reenrollment")]
-#[test_case::test_case(Some((20, 1)); "two_copies_exceed_the_limit")]
-#[test_case::test_case(Some((40, 0)); "one_copy_exceeds_the_limit_without_sampling")]
+#[test_case::test_case(None, ShadowVariant::DedicatedTurn; "capture_failure_and_reenrollment")]
+#[test_case::test_case(None, ShadowVariant::Persistent; "persistent_workers_and_reenrollment")]
+#[test_case::test_case(Some((20, 1)), ShadowVariant::DedicatedTurn; "two_copies_exceed_the_limit")]
+#[test_case::test_case(Some((40, 0)), ShadowVariant::DedicatedTurn; "one_copy_exceeds_the_limit_without_sampling")]
 #[tokio::test]
 async fn shadow_intake_enrolls_only_new_opted_in_roots(
     overflow: Option<(usize, usize)>,
+    variant: ShadowVariant,
 ) -> anyhow::Result<()> {
     use codex_core::ConfigRefreshOutcome;
     use codex_core::InheritedSessionId;
@@ -668,6 +671,13 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots(
     let lifecycle = &registry.thread_lifecycle_contributors()[0];
     let mut config = test.config.clone();
     config.features.disable(Feature::GuardianV3Shadow)?;
+    if variant == ShadowVariant::Persistent {
+        Arc::make_mut(config.guardian_v3.as_mut().context("root settings")?).shadow_variant_split =
+            Some(codex_features::GuardianV3ShadowVariantSplit {
+                dedicated_turn: 0,
+                persistent: 100,
+            });
+    }
     let mode = test
         .codex
         .thread_settings_snapshot()
@@ -681,6 +691,7 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots(
         session_store: &session,
         thread_store: thread,
         turn_store: &turn,
+        has_output_schema: false,
     };
     let turns = &registry.turn_lifecycle_contributors()[0];
     // Force the first lookup to fail, then retry with the live manager on a turn.
@@ -776,10 +787,14 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots(
         .context("child reviewer")?;
     assert!(child_store.get::<super::RootWorker>().is_none());
     for reviewer in [&old_reviewer, &child_reviewer] {
-        assert!(matches!(
-            reviewer.reviewer.retrieval(),
-            codex_core::guardian_review::ReviewRetrieval::Extension(prompt) if prompt.contains(ROOT_GUIDANCE)
-        ));
+        use codex_core::guardian_review::ReviewRetrieval;
+        assert_eq!(reviewer.variant, variant);
+        let prompt = match (variant, reviewer.reviewer.retrieval()) {
+            (ShadowVariant::DedicatedTurn, ReviewRetrieval::Extension(prompt))
+            | (ShadowVariant::Persistent, ReviewRetrieval::PersistentShadow(prompt)) => prompt,
+            _ => anyhow::bail!("review strategy did not match root enrollment"),
+        };
+        assert!(prompt.contains(ROOT_GUIDANCE));
     }
     if let Some((message_kib, expected_calls)) = overflow {
         use serde_json::json;
@@ -953,6 +968,8 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots(
         .get::<ShadowReviewer>()
         .context("fresh child reviewer")?;
     assert!(!new_child.cancellation.is_cancelled());
+    assert_eq!(new_reviewer.variant, variant);
+    assert_eq!(new_child.variant, variant);
     let export = crate::feedback_board(&test.thread_manager, child_id)
         .await
         .context("re-enrolled child's shadow board")?;

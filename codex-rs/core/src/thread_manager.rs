@@ -55,6 +55,8 @@ use codex_attachment_store::AttachmentStore;
 use codex_attachment_store::InlineAttachmentStore;
 use codex_code_mode::CodeModeSessionProvider;
 use codex_code_mode::DisabledCodeModeSessionProvider;
+use codex_core_plugins::CompositePluginProvider;
+use codex_core_plugins::PluginProvider;
 use codex_core_plugins::PluginsManager;
 use codex_exec_server::EnvironmentManager;
 use codex_execpolicy::Policy;
@@ -424,8 +426,6 @@ pub struct StartThreadOptions {
     /// Tool version captured by a host preparing a child on another runtime.
     pub inherited_multi_agent_version: Option<MultiAgentVersion>,
     pub config: Config,
-    /// Opt out of root enrollment unless managed policy requires propagation.
-    pub prevent_daybreak_program_propagation_enrollment: bool,
     /// Trusted host country for the initial thread settings.
     pub request_country: codex_protocol::RequestCountry,
     /// Request-body cache key policy for this thread and its children. Hosts must reapply it on cold resume.
@@ -553,7 +553,6 @@ impl StartThreadOptions {
     pub fn new(config: Config) -> Self {
         Self {
             config,
-            prevent_daybreak_program_propagation_enrollment: false,
             request_country: codex_protocol::RequestCountry::default(),
             prompt_cache_key: PromptCacheKey::default(),
             thread_instructions_provider: None,
@@ -681,6 +680,7 @@ impl ThreadSpawnRequest {
             config.include_environment_context = false;
             config.notify = None;
             config.compact_prompt = None;
+            config.disable_history_notes();
             init.insert(crate::McpServersDisabled);
             init.insert(crate::session::SkipExecutorCapabilityDiscovery);
         }
@@ -848,6 +848,7 @@ impl ThreadManager {
         config: &Config,
         startup: StartupModels,
         codex_apps_tools_cache: CodexAppsToolsCache,
+        plugin_provider: Arc<dyn PluginProvider>,
         session_source: SessionSource,
         environment_manager: Arc<EnvironmentManager>,
         extensions: Arc<ExtensionRegistry<Config>>,
@@ -879,6 +880,7 @@ impl ThreadManager {
             Arc::clone(&auth_manager),
             Arc::clone(&runtime_auth),
             skills_service.clone(),
+            plugin_provider,
         ));
         let mcp_manager = Arc::new(McpManager::new_with_extensions(
             Arc::clone(&plugins_manager),
@@ -1131,6 +1133,7 @@ impl ThreadManager {
             Arc::clone(&auth_manager),
             Arc::clone(&runtime_auth),
             skills_service.clone(),
+            Arc::new(CompositePluginProvider::local_and_remote()),
         ));
         let mcp_manager = Arc::new(McpManager::new(Arc::clone(&plugins_manager)));
         // This test constructor has no Config input. Tests that need a non-local
@@ -2893,7 +2896,6 @@ impl ThreadManagerState {
         let StartThreadOptions {
             inherited_multi_agent_version,
             mut config,
-            prevent_daybreak_program_propagation_enrollment,
             request_country,
             prompt_cache_key,
             thread_instructions_provider,
@@ -2918,9 +2920,6 @@ impl ThreadManagerState {
             mut reserved_thread_id,
             disabled_plugin_ids,
         } = options;
-        if prevent_daybreak_program_propagation_enrollment {
-            thread_extension_init.insert(crate::agent::helper_daybreak::PreventRootEnrollment);
-        }
         if resume_preparation.is_some()
             && (config.ephemeral || !matches!(&initial_history, InitialHistory::Resumed(_)))
         {
@@ -2947,9 +2946,7 @@ impl ThreadManagerState {
             }
             // On resume, limit the parent's environments to those granted to the child.
             if let Some(snapshot) = &mut inherited_environments {
-                snapshot
-                    .environments
-                    .retain(|env| limit.contains(&env.selection().environment_id));
+                snapshot.retain_ids(&limit);
             }
             config.spawn_environment_ids = Some(limit);
         }
@@ -2994,6 +2991,7 @@ impl ThreadManagerState {
                 }
             });
         thread_extension_init.insert(isolation);
+        let is_resumed_thread = matches!(&initial_history, InitialHistory::Resumed(_));
         let environment_requests = environment_requests
             .or_else(|| {
                 let SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }) = &session_source
@@ -3001,8 +2999,8 @@ impl ThreadManagerState {
                     return None;
                 };
                 inherited_environments
-                    .as_ref()
-                    .map(TurnEnvironmentSnapshot::inheritable_requests)
+                    .as_mut()
+                    .map(|s| s.prepare_native_worker(is_resumed_thread))
             })
             .unwrap_or_else(|| {
                 default_thread_environment_requests(
@@ -3011,7 +3009,6 @@ impl ThreadManagerState {
                     &config.workspace_roots,
                 )
             });
-        let is_resumed_thread = matches!(&initial_history, InitialHistory::Resumed(_));
         if reserved_thread_id.is_some() && matches!(&initial_history, InitialHistory::Resumed(_)) {
             return Err(CodexErr::InvalidRequest(
                 "reserved thread ID cannot be used when resuming a thread".to_string(),

@@ -1,0 +1,532 @@
+/*!
+
+# Windows Credential Manager credential store
+
+This module uses Windows Generic credentials to store entries.
+These are identified by a single string (called their _target name_).
+They also have a number of non-identifying but manipulable attributes:
+a _username_, a _comment_, and a _target alias_.
+
+For a given <_service_, _username_> pair,
+this module uses the concatenated string `username.service`
+as the mapped credential's _target name_, and
+fills the _username_ and _comment_ fields with appropriate strings.
+(This convention allows multiple users to store passwords for the same service.)
+
+Because the Windows credential manager doesn't support multiple collections of credentials,
+and because many Windows programs use _only_ the service name as the credential _target name_,
+the `Entry::new_with_target` call uses the `target` parameter as the credential's _target name_
+rather than concatenating the username and service.
+So if you have a custom algorithm you want to use for computing the Windows target name,
+you can specify the target name directly.  (You still need to provide a service and username,
+because they are used in the credential's metadata.)
+
+The [get_attributes](crate::Entry::get_attributes)
+call will return the values in the `username`, `comment`, and `target_alias` fields
+(using those strings as the attribute names),
+and the [update_attributes](crate::Entry::update_attributes)
+call allows setting those fields.
+
+## Caveat
+
+Reads and writes of the same entry from multiple threads
+are not guaranteed to be serialized by the Windows Credential Manager in
+the order in which they were made.  Careful testing has
+shown that modifying the same entry in the same (almost simultaneous) order from
+different threads produces different results on different runs.
+*/
+
+use super::credential::Credential;
+use super::credential::CredentialApi;
+use super::credential::CredentialBuilder;
+use super::credential::CredentialBuilderApi;
+use super::error::Error as ErrorCode;
+use super::error::Result;
+use byteorder::ByteOrder;
+use byteorder::LittleEndian;
+use std::collections::HashMap;
+use std::iter::once;
+use std::mem::MaybeUninit;
+use std::str;
+use windows_sys::Win32::Foundation::ERROR_BAD_USERNAME;
+use windows_sys::Win32::Foundation::ERROR_INVALID_FLAGS;
+use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+use windows_sys::Win32::Foundation::ERROR_NO_SUCH_LOGON_SESSION;
+use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Security::Credentials::CRED_FLAGS;
+use windows_sys::Win32::Security::Credentials::CRED_MAX_CREDENTIAL_BLOB_SIZE;
+use windows_sys::Win32::Security::Credentials::CRED_MAX_GENERIC_TARGET_NAME_LENGTH;
+use windows_sys::Win32::Security::Credentials::CRED_MAX_STRING_LENGTH;
+use windows_sys::Win32::Security::Credentials::CRED_MAX_USERNAME_LENGTH;
+use windows_sys::Win32::Security::Credentials::CRED_PERSIST_ENTERPRISE;
+use windows_sys::Win32::Security::Credentials::CRED_TYPE_GENERIC;
+use windows_sys::Win32::Security::Credentials::CREDENTIAL_ATTRIBUTEW;
+use windows_sys::Win32::Security::Credentials::CREDENTIALW;
+use windows_sys::Win32::Security::Credentials::CredDeleteW;
+use windows_sys::Win32::Security::Credentials::CredFree;
+use windows_sys::Win32::Security::Credentials::CredReadW;
+use windows_sys::Win32::Security::Credentials::CredWriteW;
+use zeroize::Zeroize;
+
+/// The representation of a Windows Generic credential.
+///
+/// See the module header for the meanings of these fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WinCredential {
+    pub username: String,
+    pub target_name: String,
+    pub target_alias: String,
+    pub comment: String,
+}
+
+// Windows API type mappings:
+// DWORD is u32
+// LPCWSTR is *const u16
+// BOOL is i32 (false = 0, true = 1)
+// PCREDENTIALW = *mut CREDENTIALW
+
+impl CredentialApi for WinCredential {
+    /// Create and write a credential with password for this entry.
+    ///
+    /// The new credential replaces any existing one in the store.
+    /// Since there is only one credential with a given _target name_,
+    /// there is no chance of ambiguity.
+    fn set_password(&self, password: &str) -> Result<()> {
+        self.validate_attributes(None, Some(password))?;
+        // Password strings are converted to UTF-16, because that's the native
+        // charset for Windows strings.  This allows interoperability with native
+        // Windows credential APIs.  But the storage for the credential is actually
+        // a little-endian blob, because Windows credentials can contain anything.
+        let mut blob_u16 = to_wstr_no_null(password);
+        let mut blob = vec![0; blob_u16.len() * 2];
+        LittleEndian::write_u16_into(&blob_u16, &mut blob);
+        let result = self.set_secret(&blob);
+        // make sure that the copies of the secret are erased
+        blob_u16.zeroize();
+        blob.zeroize();
+        result
+    }
+
+    /// Create and write a credential with secret for this entry.
+    ///
+    /// The new credential replaces any existing one in the store.
+    /// Since there is only one credential with a given _target name_,
+    /// there is no chance of ambiguity.
+    fn set_secret(&self, secret: &[u8]) -> Result<()> {
+        self.validate_attributes(Some(secret), None)?;
+        self.save_credential(secret)
+    }
+
+    /// Look up the password for this entry, if any.
+    ///
+    /// Returns a [NoEntry](ErrorCode::NoEntry) error if there is no
+    /// credential in the store.
+    fn get_password(&self) -> Result<String> {
+        self.extract_from_platform(extract_password)
+    }
+
+    /// Look up the secret for this entry, if any.
+    ///
+    /// Returns a [NoEntry](ErrorCode::NoEntry) error if there is no
+    /// credential in the store.
+    fn get_secret(&self) -> Result<Vec<u8>> {
+        self.extract_from_platform(extract_secret)
+    }
+
+    /// Get the attributes from the credential for this entry, if it exists.
+    ///
+    /// Returns a [NoEntry](ErrorCode::NoEntry) error if there is no
+    /// credential in the store.
+    fn get_attributes(&self) -> Result<HashMap<String, String>> {
+        let cred = self.extract_from_platform(Self::extract_credential)?;
+        let mut attributes: HashMap<String, String> = HashMap::new();
+        attributes.insert("comment".to_string(), cred.comment.clone());
+        attributes.insert("target_alias".to_string(), cred.target_alias.clone());
+        attributes.insert("username".to_string(), cred.username.clone());
+        Ok(attributes)
+    }
+
+    /// Update the attributes on the credential for this entry, if it exists.
+    ///
+    /// Returns a [NoEntry](ErrorCode::NoEntry) error if there is no
+    /// credential in the store.
+    fn update_attributes(&self, attributes: &HashMap<&str, &str>) -> Result<()> {
+        let secret = self.extract_from_platform(extract_secret)?;
+        let mut cred = self.extract_from_platform(Self::extract_credential)?;
+        if let Some(comment) = attributes.get(&"comment") {
+            cred.comment = comment.to_string();
+        }
+        if let Some(target_alias) = attributes.get(&"target_alias") {
+            cred.target_alias = target_alias.to_string();
+        }
+        if let Some(username) = attributes.get(&"username") {
+            cred.username = username.to_string();
+        }
+        cred.validate_attributes(Some(&secret), None)?;
+        cred.save_credential(&secret)
+    }
+
+    /// Delete the underlying generic credential for this entry, if any.
+    ///
+    /// Returns a [NoEntry](ErrorCode::NoEntry) error if there is no
+    /// credential in the store.
+    fn delete_credential(&self) -> Result<()> {
+        self.validate_attributes(None, None)?;
+        let target_name = to_wstr(&self.target_name);
+        let cred_type = CRED_TYPE_GENERIC;
+        match unsafe { CredDeleteW(target_name.as_ptr(), cred_type, 0) } {
+            0 => Err(decode_error()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Return the underlying concrete object with an `Any` type so that it can
+    /// be downgraded to a [WinCredential] for platform-specific processing.
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    /// Expose the concrete debug formatter for use via the [Credential] trait
+    fn debug_fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+
+impl WinCredential {
+    fn validate_attributes(&self, secret: Option<&[u8]>, password: Option<&str>) -> Result<()> {
+        if self.username.len() > CRED_MAX_USERNAME_LENGTH as usize {
+            return Err(ErrorCode::TooLong(
+                String::from("user"),
+                CRED_MAX_USERNAME_LENGTH,
+            ));
+        }
+        if self.target_name.is_empty() {
+            return Err(ErrorCode::Invalid(
+                "target".to_string(),
+                "cannot be empty".to_string(),
+            ));
+        }
+        if self.target_name.len() > CRED_MAX_GENERIC_TARGET_NAME_LENGTH as usize {
+            return Err(ErrorCode::TooLong(
+                String::from("target"),
+                CRED_MAX_GENERIC_TARGET_NAME_LENGTH,
+            ));
+        }
+        if self.target_alias.len() > CRED_MAX_STRING_LENGTH as usize {
+            return Err(ErrorCode::TooLong(
+                String::from("target alias"),
+                CRED_MAX_STRING_LENGTH,
+            ));
+        }
+        if self.comment.len() > CRED_MAX_STRING_LENGTH as usize {
+            return Err(ErrorCode::TooLong(
+                String::from("comment"),
+                CRED_MAX_STRING_LENGTH,
+            ));
+        }
+        if let Some(secret) = secret {
+            if secret.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
+                return Err(ErrorCode::TooLong(
+                    String::from("secret"),
+                    CRED_MAX_CREDENTIAL_BLOB_SIZE,
+                ));
+            }
+        }
+        if let Some(password) = password {
+            // We're going to store the password as UTF-16, so first transform it to UTF-16,
+            // count its runes, and then multiply by 2 to get the number of bytes needed.
+            if password.encode_utf16().count() * 2 > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
+                return Err(ErrorCode::TooLong(
+                    String::from("password encoded as UTF-16"),
+                    CRED_MAX_CREDENTIAL_BLOB_SIZE,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Write this credential into the underlying store as a Generic credential
+    ///
+    /// You must always have validated attributes before you call this!
+    fn save_credential(&self, secret: &[u8]) -> Result<()> {
+        let mut username = to_wstr(&self.username);
+        let mut target_name = to_wstr(&self.target_name);
+        let mut target_alias = to_wstr(&self.target_alias);
+        let mut comment = to_wstr(&self.comment);
+        let mut blob = secret.to_vec();
+        let blob_len = blob.len() as u32;
+        let flags = CRED_FLAGS::default();
+        let cred_type = CRED_TYPE_GENERIC;
+        let persist = CRED_PERSIST_ENTERPRISE;
+        // Ignored by CredWriteW
+        let last_written = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let attribute_count = 0;
+        let attributes: *mut CREDENTIAL_ATTRIBUTEW = std::ptr::null_mut();
+        let mut credential = CREDENTIALW {
+            Flags: flags,
+            Type: cred_type,
+            TargetName: target_name.as_mut_ptr(),
+            Comment: comment.as_mut_ptr(),
+            LastWritten: last_written,
+            CredentialBlobSize: blob_len,
+            CredentialBlob: blob.as_mut_ptr(),
+            Persist: persist,
+            AttributeCount: attribute_count,
+            Attributes: attributes,
+            TargetAlias: target_alias.as_mut_ptr(),
+            UserName: username.as_mut_ptr(),
+        };
+        // raw pointer to credential, is coerced from &mut
+        let p_credential: *const CREDENTIALW = &mut credential;
+        // Call windows API
+        let result = match unsafe { CredWriteW(p_credential, 0) } {
+            0 => Err(decode_error()),
+            _ => Ok(()),
+        };
+        // erase the copy of the secret
+        blob.zeroize();
+        result
+    }
+
+    /// Construct a credential from this credential's underlying Generic credential.
+    ///
+    /// This can be useful for seeing modifications made by a third party.
+    pub fn get_credential(&self) -> Result<Self> {
+        self.extract_from_platform(Self::extract_credential)
+    }
+
+    fn extract_from_platform<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&CREDENTIALW) -> Result<T>,
+    {
+        self.validate_attributes(None, None)?;
+        let mut p_credential = MaybeUninit::uninit();
+        // at this point, p_credential is just a pointer to nowhere.
+        // The allocation happens in the `CredReadW` call below.
+        let result = {
+            let cred_type = CRED_TYPE_GENERIC;
+            let target_name = to_wstr(&self.target_name);
+            unsafe {
+                CredReadW(
+                    target_name.as_ptr(),
+                    cred_type,
+                    0,
+                    p_credential.as_mut_ptr(),
+                )
+            }
+        };
+        match result {
+            0 => {
+                // `CredReadW` failed, so no allocation has been done, so no free needs to be done
+                Err(decode_error())
+            }
+            _ => {
+                // `CredReadW` succeeded, so p_credential points at an allocated credential.
+                // To do anything with it, we need to cast it to the right type.  That takes two steps:
+                // first we remove the "uninitialized" guard around it, then we reinterpret it as a
+                // pointer to the right structure type.
+                let p_credential = unsafe { p_credential.assume_init() };
+                let w_credential: CREDENTIALW = unsafe { *p_credential };
+                // Now we can apply the passed extractor function to the credential.
+                let result = f(&w_credential);
+                // Finally, we erase the secret and free the allocated credential.
+                erase_secret(&w_credential);
+                unsafe { CredFree(p_credential as *mut _) };
+                result
+            }
+        }
+    }
+
+    fn extract_credential(w_credential: &CREDENTIALW) -> Result<Self> {
+        Ok(Self {
+            username: unsafe { from_wstr(w_credential.UserName) },
+            target_name: unsafe { from_wstr(w_credential.TargetName) },
+            target_alias: unsafe { from_wstr(w_credential.TargetAlias) },
+            comment: unsafe { from_wstr(w_credential.Comment) },
+        })
+    }
+
+    /// Create a credential for the given target, service, and user.
+    ///
+    /// Creating a credential does not create a matching Generic credential
+    /// in the Windows Credential Manager.
+    /// If there isn't already one there, it will be created only
+    /// when [set_password](WinCredential::set_password) is
+    /// called.
+    pub fn new_with_target(
+        target: Option<&str>,
+        service: &str,
+        user: &str,
+    ) -> Result<WinCredential> {
+        const VERSION: &str = env!("CARGO_PKG_VERSION");
+        let credential = if let Some(target) = target {
+            // if target.is_empty() {
+            //     return Err(ErrorCode::Invalid(
+            //         "target".to_string(),
+            //         "cannot be empty".to_string(),
+            //     ));
+            // }
+            Self {
+                // On Windows, the target name is all that's used to
+                // search for the credential, so we allow clients to
+                // specify it if they want a different convention.
+                username: user.to_string(),
+                target_name: target.to_string(),
+                target_alias: String::new(),
+                comment: format!("keyring v{VERSION}"),
+            }
+        } else {
+            Self {
+                // Note: default concatenation of user and service name is
+                // used because windows uses target_name as sole identifier.
+                // See the module docs for more rationale.  Also see this issue
+                // for Python: https://github.com/jaraco/keyring/issues/47
+                //
+                // Note that it's OK to have an empty user or service name,
+                // because the format for the target name will not be empty.
+                // But it's certainly not recommended.
+                username: user.to_string(),
+                target_name: format!("{user}.{service}"),
+                target_alias: String::new(),
+                comment: format!("keyring v{VERSION}"),
+            }
+        };
+        credential.validate_attributes(None, None)?;
+        Ok(credential)
+    }
+}
+
+/// The builder for Windows Generic credentials.
+pub struct WinCredentialBuilder {}
+
+/// Returns an instance of the Windows credential builder.
+///
+/// On Windows,
+/// this is called once when an entry is first created.
+pub fn default_credential_builder() -> Box<CredentialBuilder> {
+    Box::new(WinCredentialBuilder {})
+}
+
+impl CredentialBuilderApi for WinCredentialBuilder {
+    /// Build a [WinCredential] for the given target, service, and user.
+    fn build(&self, target: Option<&str>, service: &str, user: &str) -> Result<Box<Credential>> {
+        Ok(Box::new(WinCredential::new_with_target(
+            target, service, user,
+        )?))
+    }
+
+    /// Return the underlying builder object with an `Any` type so that it can
+    /// be downgraded to a [WinCredentialBuilder] for platform-specific processing.
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+fn extract_password(credential: &CREDENTIALW) -> Result<String> {
+    let mut blob = extract_secret(credential)?;
+    // 3rd parties may write credential data with an odd number of bytes,
+    // so we make sure that we don't try to decode those as utf16
+    if blob.len() % 2 != 0 {
+        return Err(ErrorCode::BadEncoding(blob));
+    }
+    // This should be a UTF-16 string, so convert it to
+    // a UTF-16 vector and then try to decode it.
+    let mut blob_u16 = vec![0; blob.len() / 2];
+    LittleEndian::read_u16_into(&blob, &mut blob_u16);
+    let result = match String::from_utf16(&blob_u16) {
+        Err(_) => Err(ErrorCode::BadEncoding(blob)),
+        Ok(s) => {
+            // we aren't returning the blob, so clear it
+            blob.zeroize();
+            Ok(s)
+        }
+    };
+    // we aren't returning the utf16 blob, so clear it
+    blob_u16.zeroize();
+    result
+}
+
+fn extract_secret(credential: &CREDENTIALW) -> Result<Vec<u8>> {
+    let blob_pointer: *const u8 = credential.CredentialBlob;
+    let blob_len: usize = credential.CredentialBlobSize as usize;
+    if blob_len == 0 {
+        return Ok(Vec::new());
+    }
+    let blob = unsafe { std::slice::from_raw_parts(blob_pointer, blob_len) };
+    Ok(blob.to_vec())
+}
+
+fn erase_secret(credential: &CREDENTIALW) {
+    let blob_pointer: *mut u8 = credential.CredentialBlob;
+    let blob_len: usize = credential.CredentialBlobSize as usize;
+    if blob_len == 0 {
+        return;
+    }
+    let blob = unsafe { std::slice::from_raw_parts_mut(blob_pointer, blob_len) };
+    blob.zeroize();
+}
+
+fn to_wstr(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(once(0)).collect()
+}
+
+fn to_wstr_no_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+unsafe fn from_wstr(ws: *const u16) -> String {
+    // null pointer case, return empty string
+    if ws.is_null() {
+        return String::new();
+    }
+    // this code from https://stackoverflow.com/a/48587463/558006
+    let len = (0..).take_while(|&i| *ws.offset(i) != 0).count();
+    if len == 0 {
+        return String::new();
+    }
+    let slice = std::slice::from_raw_parts(ws, len);
+    String::from_utf16_lossy(slice)
+}
+
+/// Windows error codes are `DWORDS` which are 32-bit unsigned ints.
+#[derive(Debug)]
+pub struct Error(pub u32);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self.0 {
+            ERROR_NO_SUCH_LOGON_SESSION => write!(f, "Windows ERROR_NO_SUCH_LOGON_SESSION"),
+            ERROR_NOT_FOUND => write!(f, "Windows ERROR_NOT_FOUND"),
+            ERROR_BAD_USERNAME => write!(f, "Windows ERROR_BAD_USERNAME"),
+            ERROR_INVALID_FLAGS => write!(f, "Windows ERROR_INVALID_FLAGS"),
+            ERROR_INVALID_PARAMETER => write!(f, "Windows ERROR_INVALID_PARAMETER"),
+            err => write!(f, "Windows error code {err}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        None
+    }
+}
+
+/// Map the last encountered Windows API error to a crate error with appropriate annotation.
+pub fn decode_error() -> ErrorCode {
+    match unsafe { GetLastError() } {
+        ERROR_NOT_FOUND => ErrorCode::NoEntry,
+        ERROR_NO_SUCH_LOGON_SESSION => {
+            ErrorCode::NoStorageAccess(wrap(ERROR_NO_SUCH_LOGON_SESSION))
+        }
+        err => ErrorCode::PlatformFailure(wrap(err)),
+    }
+}
+
+fn wrap(code: u32) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(Error(code))
+}

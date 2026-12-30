@@ -212,6 +212,9 @@ macro_rules! serialization_scope_expr {
     };
 }
 
+#[cfg(test)]
+#[path = "voice_backend_contract_tests.rs"]
+mod voice_backend_contract_tests;
 /// Generates an `enum ClientRequest` where each variant is a request that the
 /// client can send to the server. Each variant has associated `params` and
 /// `response` types. Also generates a `export_client_responses()` function to
@@ -1575,6 +1578,12 @@ client_request_definitions! {
         response: v2::GetWorkspaceMessagesResponse,
     },
 
+    DismissOrganizationMessage => "account/organizationMessages/dismiss" {
+        params: v2::DismissOrganizationMessageParams,
+        serialization: global("organization-messages"),
+        response: v2::DismissOrganizationMessageResponse,
+    },
+
     SendAddCreditsNudgeEmail => "account/sendAddCreditsNudgeEmail" {
         params: v2::SendAddCreditsNudgeEmailParams,
         serialization: global("account-auth"),
@@ -1583,6 +1592,7 @@ client_request_definitions! {
 
     FeedbackUpload => "feedback/upload" {
         params: v2::FeedbackUploadParams,
+        inspect_params: true,
         serialization: None,
         response: v2::FeedbackUploadResponse,
     },
@@ -2236,6 +2246,7 @@ server_notification_definitions! {
     GatewayOAuthChanged => "account/gatewayOAuth/changed" (v2::GatewayOAuthChangedNotification),
     AccountRateLimitsUpdated => "account/rateLimits/updated" (v2::AccountRateLimitsUpdatedNotification),
     AppListUpdated => "app/list/updated" (v2::AppListUpdatedNotification),
+    ModelListChanged => "model/list/changed" (v2::ModelListChangedNotification),
     RemoteControlStatusChanged => "remoteControl/status/changed" (v2::RemoteControlStatusChangedNotification),
     ExternalAgentConfigImportProgress => "externalAgentConfig/import/progress" (v2::ExternalAgentConfigImportProgressNotification),
     ExternalAgentConfigImportCompleted => "externalAgentConfig/import/completed" (v2::ExternalAgentConfigImportCompletedNotification),
@@ -2738,6 +2749,7 @@ mod tests {
             request_id: request_id(),
             params: v2::ConfigReadParams {
                 include_layers: false,
+                exclude_origins: None,
                 cwd: None,
             },
         };
@@ -4159,10 +4171,20 @@ mod tests {
                 "params": {
                     "cursor": null,
                     "limit": null,
-                    "threadId": null
+                    "threadId": null,
+                    "names": null,
+                    "compact": null
                 }
             }),
             serde_json::to_value(&request)?,
+        );
+        assert_eq!(
+            serde_json::from_value::<ClientRequest>(json!({
+                "method": "experimentalFeature/list",
+                "id": 8,
+                "params": {"compact": null}
+            }))?,
+            request
         );
         Ok(())
     }
@@ -4175,6 +4197,8 @@ mod tests {
                 cursor: Some("3".to_string()),
                 limit: Some(2),
                 thread_id: Some("00000000-0000-4000-8000-000000000001".to_string()),
+                names: None,
+                compact: None,
             },
         };
         assert_eq!(
@@ -4184,7 +4208,9 @@ mod tests {
                 "params": {
                     "cursor": "3",
                     "limit": 2,
-                    "threadId": "00000000-0000-4000-8000-000000000001"
+                    "threadId": "00000000-0000-4000-8000-000000000001",
+                    "names": null,
+                    "compact": null
                 }
             }),
             serde_json::to_value(&request)?,

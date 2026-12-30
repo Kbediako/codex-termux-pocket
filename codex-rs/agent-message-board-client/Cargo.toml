@@ -18,7 +18,7 @@ codex-message-board = { workspace = true }
 codex-extension-api = { workspace = true }
 codex-http-client = { workspace = true }
 codex-protocol = { workspace = true }
-eventsource-stream = { workspace = true }
+eventsource-stream2 = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

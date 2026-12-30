@@ -343,7 +343,7 @@ impl ChatWidget {
                 kind: KeyEventKind::Press,
                 ..
             } if modifiers.contains(KeyModifiers::CONTROL) && c.eq_ignore_ascii_case(&'c') => {
-                if self.active_view_is(crate::bottom_pane::ARCHIVE_CONFIRMATION_VIEW_ID) {
+                if self.active_view_is(crate::bottom_pane::SESSION_CONFIRMATION_VIEW_ID) {
                     self.set_view_transition_key_guard(
                         crate::activation_key_guard::ActivationKeyGuard::for_task_action(
                             KeyBinding::from_event(key_event),
@@ -397,7 +397,8 @@ impl ChatWidget {
 
         const REVIEW_STEER_UNAVAILABLE_MESSAGE: &str = "Steer messages aren't supported during /review. Press Ctrl+C now to cancel the review.";
 
-        if self.chat_keymap.interrupt_turn.is_pressed(key_event)
+        let interrupt = self.chat_keymap.interrupt_turn.is_pressed(key_event);
+        if interrupt
             && self.review.is_review_mode
             && (!self.input_queue.pending_steers.is_empty()
                 || !self.input_queue.rejected_steers_queue.is_empty())
@@ -409,16 +410,23 @@ impl ChatWidget {
             return KeyEventAction::None;
         }
 
-        if self.chat_keymap.interrupt_turn.is_pressed(key_event)
-            && (!self.input_queue.pending_steers.is_empty()
-                || self
-                    .cloud_steer_turns()
-                    .any(|turn| Some(turn) == self.last_turn_id()))
+        let pending = &self.input_queue.pending_steers;
+        let retry_queued = interrupt
+            && self
+                .input_queue
+                .queued_user_messages
+                .iter()
+                .filter_map(QueuedUserMessage::steer_turn_id)
+                .any(|turn| Some(turn) == self.last_turn_id());
+        if interrupt
+            && (!pending.is_empty() || retry_queued)
             && self.bottom_pane.is_task_running()
             && self.bottom_pane.no_modal_or_popup_active()
             && !self.should_handle_vim_insert_escape(key_event)
         {
-            self.input_queue.submit_pending_steers_after_interrupt = true;
+            // Esc still stops the turn when the only steer is waiting for a receipt.
+            self.input_queue.submit_pending_steers_after_interrupt =
+                retry_queued || pending.iter().any(|steer| !steer.needs_confirmation);
             if self.submit_op(AppCommand::interrupt()) {
                 self.pause_active_goal_for_interrupt();
             } else {
@@ -480,6 +488,13 @@ impl ChatWidget {
     }
 
     pub(super) fn can_attach_clipboard_image(&mut self, context: ClipboardPasteContext) -> bool {
+        if context == ClipboardPasteContext::EmptyPaste {
+            return !self.blocks_direct_input
+                && !self.shortcut_overlay_visible()
+                && !self.cloud_submission_freezes_composer()
+                && !self.startup_submission_has_protected_input()
+                && self.bottom_pane.accepts_image_paste();
+        }
         if self.dot_room.is_some() {
             return true;
         }
@@ -574,6 +589,14 @@ impl ChatWidget {
         self.request_redraw();
     }
 
+    pub(crate) fn main_screen(&self) -> Option<crate::app::MainScreen> {
+        self.bottom_pane.main_screen()
+    }
+
+    pub(crate) fn dismiss_main_screen(&mut self) {
+        self.bottom_pane.dismiss_main_screen();
+    }
+
     pub(crate) fn take_active_view(&mut self, view_id: &str) -> Option<Box<dyn BottomPaneView>> {
         self.bottom_pane.take_active_view(view_id)
     }
@@ -640,8 +663,6 @@ impl ChatWidget {
     }
 
     pub(crate) fn can_run_ctrl_l_clear_now(&mut self) -> bool {
-        // Ctrl+L is not a slash command, but it follows /clear's current rule:
-        // block while a task is running.
         if !self.bottom_pane.is_task_running() {
             return true;
         }
@@ -752,21 +773,29 @@ impl ChatWidget {
         }
     }
 
-    pub(crate) fn handle_paste(&mut self, text: String) {
+    pub(crate) fn handle_paste(&mut self, text: String) -> KeyEventAction {
         self.cancel_quick_dial_menu();
         if (self.is_read_only_view() || self.has_provider_error())
             && !self.bottom_pane.has_active_view()
         {
-            return;
+            return KeyEventAction::None;
         }
         if self.cloud_submission_freezes_composer() {
-            return;
+            return KeyEventAction::None;
         }
         if !self.startup_submission_has_protected_input() {
             self.cancel_startup_submission();
         }
-        self.bottom_pane.handle_paste(text);
+        let try_image = self.bottom_pane.handle_paste(text);
         self.refresh_startup_recovery();
+        if try_image {
+            KeyEventAction::PasteImage {
+                text_fallback: None,
+                context: ClipboardPasteContext::EmptyPaste,
+            }
+        } else {
+            KeyEventAction::None
+        }
     }
 
     pub(crate) fn is_in_paste_burst(&self) -> bool {

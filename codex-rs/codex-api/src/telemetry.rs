@@ -19,8 +19,8 @@ pub trait SseTelemetry: Send + Sync {
         result: &Result<
             Option<
                 Result<
-                    eventsource_stream::Event,
-                    eventsource_stream::EventStreamError<TransportError>,
+                    eventsource_stream2::Event,
+                    eventsource_stream2::EventStreamError<TransportError>,
                 >,
             >,
             tokio::time::error::Elapsed,

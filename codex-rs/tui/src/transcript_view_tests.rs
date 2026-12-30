@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::history_cell::new_user_prompt;
+use crate::motion::MotionMode;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
@@ -491,6 +492,68 @@ fn hidden_initial_entries_do_not_add_a_separator_but_visible_entries_do() {
     assert_eq!(render(&mut view, &cells, /*width*/ 20, /*height*/ 5), frame);
 }
 
+pub(super) fn chat(view: &mut TranscriptView, cells: &[Arc<dyn HistoryCell>], rows: u16) -> Buffer {
+    let area = Rect::new(/*x*/ 0, /*y*/ 0, /*width*/ 20, rows);
+    let mut buffer = Buffer::empty(area);
+    view.render_with_turn_tip_space(area, &mut buffer, cells, /*tip*/ None);
+    buffer
+}
+
+pub(super) fn partial_chat(cells: &[Arc<dyn HistoryCell>], rows: u16) -> (TranscriptView, Buffer) {
+    let mut view = TranscriptView {
+        history: TranscriptHistoryState::Partial,
+        ..TranscriptView::default()
+    };
+    let frame = chat(&mut view, cells, rows);
+    (view, frame)
+}
+
+#[test]
+fn partial_history_fills_upward_above_the_live_tail() {
+    let mut cells = vec![cell(""), cell("Recent")];
+    let mut view = TranscriptView::default();
+    let tail = |text: &'static str| move |_| Some(vec![HyperlinkLine::from(text)]);
+    view.sync_live_tail(/*width*/ 20, /*key*/ None, tail("Live"));
+    view.history = TranscriptHistoryState::Partial;
+    let partial = chat(&mut view, &cells, /*rows*/ 6);
+    assert!(view.remaining_area().is_empty());
+    insta::assert_debug_snapshot!(text(&partial), @r#""\n\n\nRecent\n\nLive""#);
+    view.scroll(&cells, /*rows*/ -1);
+    view.sync_live_tail(/*width*/ 20, /*key*/ None, tail("New"));
+    assert_eq!(chat(&mut view, &cells, /*rows*/ 6), partial);
+    view.scroll(&cells, /*rows*/ -1);
+    view.begin_search();
+    let mut small = chat(&mut view, &cells, /*rows*/ 3);
+    cells.insert(/*index*/ 0, cell("Earlier"));
+    view.history_page_loaded(&cells, 0..1, /*inserted_images*/ None);
+    view.cancel_search();
+    view.render_passive(small.area, &mut small, &cells, /*inset*/ 0);
+    let mut loading = chat(&mut view, &cells, /*rows*/ 6);
+    assert_eq!(text(&loading), "\nEarlier\n\nRecent\n\nLive");
+    view.jump_to_latest();
+    view.render_passive(loading.area, &mut loading, &cells, /*inset*/ 1);
+    assert_eq!(text(&loading), "Earlier\n\nRecent\n\nNew\n");
+    view.history = TranscriptHistoryState::Complete;
+    assert_eq!(chat(&mut view, &cells, /*rows*/ 6), loading);
+}
+
+#[test]
+fn partial_history_removes_hidden_prompts_while_paused() {
+    let mut cells = vec![cell("context"), prompt("internal"), cell("reply")];
+    let (mut view, before) = partial_chat(&cells, /*rows*/ 10);
+    assert!(text(&before).contains("internal"));
+    view.scroll(&cells, /*rows*/ -1);
+    view.hide_prompts(&cells, &[1], |_| vec![1]);
+    cells.remove(/*index*/ 1);
+    view.restart_search();
+    view.history_loaded(&cells, 0..0);
+    cells.insert(/*index*/ 0, cell("Earlier"));
+    view.history_page_loaded(&cells, 0..1, /*inserted_images*/ None);
+    let frame = chat(&mut view, &cells, /*rows*/ 10);
+    assert!(!view.is_following());
+    insta::assert_debug_snapshot!(text(&frame), @r#""\n\n\n\n\nEarlier\n\ncontext\n\nreply""#);
+}
+
 #[test]
 fn reading_survives_prepend_and_new_output_then_returns_to_latest() {
     let mut cells = vec![cell("older\nline two"), cell("current\nlast line")];
@@ -537,6 +600,112 @@ fn prepending_history_updates_pagination_position_before_the_next_frame() {
         (anchor.key, anchor.index),
         (EntryKey::cell(&cells[100]), 100)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn scrolling_into_a_pending_page_holds_the_first_message_then_reveals_older_rows() {
+    let lineage = crate::history_cell::ForkedThreadHistoryCell(
+        crate::history_cell::PlainHistoryCell::new(vec!["Forked thread".into()]),
+    );
+    let current = cell("Current\nNext\nThird\nFourth\nFifth\nLast");
+    let mut cells: Vec<Arc<dyn HistoryCell>> = vec![Arc::new(lineage), current];
+    let mut view = TranscriptView {
+        history: TranscriptHistoryState::LoadingOlder,
+        ..TranscriptView::default()
+    };
+    let draw = |view: &mut TranscriptView, cells: &[_]| {
+        view.sync_turn_details(cells, /*enabled*/ true, /*active*/ None);
+        text(&render(view, cells, /*width*/ 35, /*height*/ 6))
+    };
+    draw(&mut view, &cells);
+    view.scroll(&cells, /*rows*/ -2);
+    let compact = render(&mut view, &cells, /*width*/ 25, /*height*/ 4);
+    assert_eq!(
+        text(&compact),
+        "Loading earlier messages…\nCurrent\nNext\nThird"
+    );
+    let frame = render(&mut view, &cells, /*width*/ 35, /*height*/ 6);
+    let waiting = text(&frame);
+    insta::assert_snapshot!(waiting, @"
+    ┌─────────────────────────────────┐
+    │    Loading earlier messages…    │
+    └─────────────────────────────────┘
+    Current
+    Next
+    Third
+    ");
+    let dim = |point: (u16, u16)| {
+        frame[point]
+            .modifier
+            .contains(ratatui::style::Modifier::DIM)
+    };
+    assert!(dim((0, 0)) && dim((5, 1)) && !dim((0, 3)));
+    for _ in 0..3 {
+        view.scroll(&cells, /*rows*/ -1);
+        assert_eq!(draw(&mut view, &cells), waiting);
+    }
+    // The six searches above Current occupy one row on screen.
+    for id in 1..=6 {
+        let search = crate::history_cell::new_web_search_call(
+            id.to_string(),
+            String::new(),
+            codex_app_server_protocol::WebSearchAction::Other,
+        );
+        cells.insert(id, Arc::new(search));
+    }
+    cells.insert(/*index*/ 1, cell("1\n2\n3\n4\n5\n6\n7"));
+    view.history_loaded(&cells, 1..8);
+    view.history = TranscriptHistoryState::Partial;
+    view.reveal_older_page(&cells, 1..8, MotionMode::Animated, /*active*/ None);
+    view.scroll(&cells, /*rows*/ -1);
+    assert_eq!(draw(&mut view, &cells), "\n\n\nCurrent\nNext\nThird");
+    assert!(view.advance_history_scroll(&cells));
+    let first = draw(&mut view, &cells);
+    let group = first.lines().nth(1).unwrap();
+    assert!(group.contains("6 tool calls"));
+    assert_eq!(first, format!("7\n{group}\n\nCurrent\nNext\nThird"));
+    tokio::time::advance(std::time::Duration::from_millis(/*millis*/ 120)).await;
+    assert!(view.advance_history_scroll(&cells));
+    let middle = draw(&mut view, &cells);
+    assert_eq!(middle, format!("5\n6\n7\n{group}\n\nCurrent"));
+    assert!(!view.needs_history(&cells));
+    tokio::time::advance(std::time::Duration::from_millis(/*millis*/ 120)).await;
+    assert!(!view.advance_history_scroll(&cells));
+    assert_eq!(draw(&mut view, &cells), "1\n2\n3\n4\n5\n6");
+    view.begin_search();
+    view.paste_search("Forked thread");
+    while view.advance_search(&cells) {}
+    assert!(draw(&mut view, &cells).contains("Forked thread"));
+}
+
+#[test]
+fn prefetch_and_interrupting_a_wait_preserve_the_reading_anchor() {
+    for action in ["prefetch", "scroll down", "select"] {
+        let mut cells = vec![cell("Alpha\nB\nC\nD\nE\nF")];
+        let (mut view, _) = partial_chat(&cells, /*rows*/ 3);
+        view.history = TranscriptHistoryState::LoadingOlder;
+        view.scroll(&cells, if action == "prefetch" { -1 } else { -3 });
+        let waiting = chat(&mut view, &cells, /*rows*/ 3);
+        if action == "scroll down" {
+            assert!(text(&waiting).contains("Loading…"));
+            view.scroll(&cells, /*rows*/ 1);
+        } else if action == "select" {
+            view.begin_selection(&cells, /*column*/ 0, /*row*/ 1, /*clicks*/ 1);
+            assert_eq!(chat(&mut view, &cells, /*rows*/ 3), waiting);
+        }
+        let before = chat(&mut view, &cells, /*rows*/ 3);
+        cells.insert(/*index*/ 0, cell("Earlier\nMessages"));
+        view.history_loaded(&cells, 0..1);
+        view.history = TranscriptHistoryState::Complete;
+        view.reveal_older_page(&cells, 0..1, MotionMode::Reduced, /*active*/ None);
+        let after = chat(&mut view, &cells, /*rows*/ 3);
+        if action == "select" {
+            view.extend_selection(/*column*/ 5, /*row*/ 1);
+            assert_eq!(view.selected_text(&cells).as_deref(), Some("Alpha"));
+        } else {
+            assert_eq!(after, before);
+        }
+    }
 }
 
 #[test]
@@ -1480,7 +1649,7 @@ fn parked_screen(
         active,
         |_| Vec::new(),
     );
-    view.render_passive(area, &mut buf, cells);
+    view.render_passive(area, &mut buf, cells, /*inset*/ 0);
     text(&buf).trim_end().to_owned()
 }
 
@@ -1490,7 +1659,7 @@ fn turn_screen(view: &mut TranscriptView, cells: &[Arc<dyn HistoryCell>]) -> Str
 
 #[test]
 fn tool_disclosure_hides_output() {
-    let image = crate::history_cell::new_image_generation_call(
+    let image = crate::test_support::image_generation_cell(
         "image".into(),
         "failed",
         Some("private prompt".into()),
@@ -1913,6 +2082,39 @@ fn tool_groups_expand_independently_inside_a_completed_turn() {
     • The fixture is missing.
     ");
 
+    // The initial page may include the completed work but omit the prompt
+    // that owns its disclosure. Keep the answers visible while paging.
+    let split = &cells[1..];
+    let mut paged = TranscriptView {
+        history: TranscriptHistoryState::Partial,
+        ..Default::default()
+    };
+    paged.sync_turn_details(split, /*enabled*/ true, /*active*/ None);
+    assert!(turn_screen(&mut paged, split).contains("Checking stderr."));
+    paged.preloaded_cloud = true;
+    insta::assert_snapshot!(turn_screen(&mut paged, split).trim(), @r"
+    • The path is valid.
+
+    • The fixture is missing.
+    ");
+    assert!(paged.begin_select_mode(split));
+    assert!(!paged.needs_history(split));
+    paged.handle_select_mode_key(KeyCode::PageUp.into(), split);
+    assert!(paged.needs_history(split));
+    paged.jump_to_latest();
+    paged.history = TranscriptHistoryState::LoadingOlder;
+    assert!(!turn_screen(&mut paged, split).contains("Checking stderr."));
+    paged.set_presentation(/*detailed*/ true, HistoryRenderMode::Rich);
+    assert!(turn_screen(&mut paged, split).contains("Checking stderr."));
+    paged.set_presentation(/*detailed*/ false, HistoryRenderMode::Rich);
+    for state in [
+        TranscriptHistoryState::Failed,
+        TranscriptHistoryState::Complete,
+    ] {
+        paged.history = state;
+        assert!(turn_screen(&mut paged, split).contains("Checking stderr."));
+    }
+
     // The wrapped prompt is taller than this viewport. Keyboard expansion keeps its control visible.
     let narrow = |view: &mut TranscriptView| {
         text(&render(view, &cells, /*width*/ 25, /*height*/ 3))
@@ -2019,7 +2221,7 @@ fn legacy_progress_stays_visible_until_a_final_answer() {
     );
     let last_row = view.area.y + view.visible.len() as u16 - 1;
     view.begin_selection(&cells, /*column*/ 15, last_row, /*clicks*/ 2);
-    let older = crate::history_cell::new_image_generation_call(
+    let older = crate::test_support::image_generation_cell(
         "older".into(),
         "failed",
         /*revised_prompt*/ None,
@@ -2090,6 +2292,7 @@ fn live_search_group_keeps_its_summary_in_the_parked_pane() {
         CommandExecutionSource::Agent,
         /*interaction_input*/ None
     ));
+    let mut declined = command.clone();
     let summary = view.sync_live_tool_summary(&[], /*enabled*/ true, Some(&command));
     view.sync_tool_tail(
         /*width*/ 40,
@@ -2134,5 +2337,24 @@ fn live_search_group_keeps_its_summary_in_the_parked_pane() {
         ▾ 2 tool calls · Searching for FIXME
           Searching for TODO in src
           Searching for FIXME in src
+    ");
+
+    let mut view = TranscriptView::default();
+    let refusal = crate::exec_cell::CommandOutput::from_execution(
+        codex_app_server_protocol::CommandExecutionStatus::Declined,
+        /*exit_code*/ None,
+        CommandExecutionSource::Agent,
+        /*output*/ None,
+    );
+    declined.complete_call("first", refusal.clone(), std::time::Duration::ZERO);
+    let mixed = parked_screen(&mut view, &[], Some(&declined));
+    declined.complete_call("second", refusal, std::time::Duration::ZERO);
+    let heading = declined.display_lines(/*width*/ 80)[0].to_string();
+    let cells: &[Arc<dyn HistoryCell>] = &[Arc::new(declined)];
+    let summary = parked_screen(&mut view, cells, /*active*/ None);
+    insta::assert_snapshot!(format!("{}\n{}\n{heading}", mixed.trim(), summary.trim()), @r"
+        ⌕ 2 tool calls · 1 declined · Search
+        ▸ Declined 2 commands
+        • Declined
     ");
 }

@@ -164,6 +164,8 @@ impl App {
                     self.chat_widget.hold_cloud_input();
                     self.ensure_thread_channel(id).mark_replay_only();
                     self.chat_widget.pause_unavailable_thread();
+                    self.chat_widget.pending_cloud_status =
+                        Some(PendingCloudStatus::RecoveryFailed);
                     self.chat_widget.add_error_message(error.to_string());
                 }
             }
@@ -218,8 +220,10 @@ impl App {
                 );
                 self.chat_widget.finish_mcp_startup_after_lag();
                 let owner = app_server_client.backend_id();
-                self.backend_registry.rex_links.backend_changed(owner);
                 self.note_backend_stream_gap(owner);
+                if owner == self.selected_backend_id() {
+                    self.chat_widget.request_redraw();
+                }
                 self.cancel_agents_overview_refresh(owner);
                 self.reset_agents_overview_discovery(owner);
                 let registry = &self.backend_registry;
@@ -301,7 +305,11 @@ impl App {
                     {
                         return;
                     }
-                    channel.history_may_be_incomplete = !channel.recovered_cloud_history;
+                    if channel.recovered_cloud_history {
+                        channel.history_may_be_incomplete = false;
+                    } else {
+                        channel.mark_history_gap();
+                    }
                     let store = channel.store.clone();
                     self.drain_outgoing_thread_events(/*reattached*/ None).await;
                     self.chat_widget.review_recovered_question_answers();
@@ -387,22 +395,9 @@ impl App {
         app_server_client: &AppServerSession,
         mut notification: ServerNotification,
     ) {
-        if let ServerNotification::ThreadSettingsUpdated(settings) = &notification
-            && let Ok(id) = ThreadId::from_string(&settings.thread_id)
-        {
-            let owner = app_server_client.backend_id().thread(id);
-            self.backend_registry.rex_links.retire(|key| key == owner);
-        }
         if let ServerNotification::FsChanged(change) = &notification
             && let Ok(request) = uuid::Uuid::parse_str(&change.watch_id)
         {
-            if self
-                .backend_registry
-                .rex_links
-                .invalidate(request, &change.changed_paths)
-            {
-                self.chat_widget.request_redraw();
-            }
             for doc in self
                 .threads
                 .sidebars
@@ -410,14 +405,10 @@ impl App {
                 .flat_map(|pane| pane.documents.values())
             {
                 if doc.backend == app_server_client.backend_id()
-                    && let Some((token, refresh)) = &doc.watch
-                    && *token == request
-                    && change.changed_paths.iter().any(|path| {
-                        doc.path
-                            .starts_with(&codex_utils_path_uri::PathUri::from_abs_path(path))
-                    })
+                    && let Some(watch) = &doc.watch
+                    && watch.changed(request, &doc.path, &change.changed_paths)
                 {
-                    refresh.send_replace(());
+                    watch.refresh.send_replace(());
                     break;
                 }
             }
@@ -563,14 +554,18 @@ impl App {
                 .entry(thread_id)
                 .or_default();
         }
-        let startup_restored = self.track_agents_overview_notification(&notification);
+        let refresh_overview = self.track_agents_overview_notification(&notification);
         if let ServerNotification::ThreadSettingsUpdated(settings) = &notification
             && let Ok(thread_id) = ThreadId::from_string(&settings.thread_id)
         {
             let key = app_server_client.backend_id().thread(thread_id);
+            // Observe at receipt. Replaying queued settings may paint an older cwd.
+            if let Some(channel) = self.threads.thread_event_channels.get_mut(&thread_id) {
+                channel.observe_live_workspace(key.backend_id, &settings.thread_settings);
+            }
             self.update_retained_blank_settings(key, settings).await;
         }
-        if startup_restored
+        if refresh_overview
             || matches!(
                 &notification,
                 ServerNotification::ThreadStarted(_)
@@ -608,9 +603,9 @@ impl App {
                     .threads
                     .pending_app_server_requests
                     .resolve_notification(&notification.thread_id, &notification.request_id)
-                    // A background permission prompt can be visible in the foreground.
-                    // Its overlay checks both the owning thread and the RPC ID.
-                    && (matches!(resolved.request, ResolvedAppServerRequest::PermissionsApproval { .. })
+                    // A parent can display a subagent's permission or sign-in prompt.
+                    // These views also check the owning thread before dismissing.
+                    && (matches!(resolved.request, ResolvedAppServerRequest::PermissionsApproval { .. } | ResolvedAppServerRequest::AppSignIn { .. })
                         || self.chat_widget.thread_id().map(|id| id.to_string()) == Some(resolved.thread_id))
                 {
                     self.chat_widget
@@ -737,6 +732,7 @@ impl App {
                     && !self.model_catalog.models().is_empty()
                     && app_server_client.thread_params_mode() != crate::ThreadParamsMode::Cloud
                 {
+                    self.model_catalog.restore_routing_models();
                     self.chat_widget.refresh_account_scoped_models();
                 }
                 if self.chat_widget.has_chatgpt_account() {
@@ -812,7 +808,10 @@ impl App {
                                 .get_mut(&app_server_client.backend_id().thread(thread_id)),
                         )
                     {
-                        if input
+                        if app_server_client.thread_params_mode() == crate::ThreadParamsMode::Cloud
+                        {
+                            input.reconcile_confirmed_messages(std::slice::from_ref(client_id));
+                        } else if input
                             .pending_steers
                             .front()
                             .is_some_and(|pending| pending.client_id == *client_id)
@@ -1011,7 +1010,8 @@ impl App {
                 });
                 return;
             }
-            let app_event_tx = self.backend_completion_sender(backend_id);
+            let app_event_tx =
+                app_server_client.task_tool_sender(self.backend_completion_sender(backend_id));
             let config = source_config.unwrap_or(&self.config);
             let generation = uuid::Uuid::new_v4();
             let request_handle = app_server_client.request_handle();
@@ -1054,7 +1054,7 @@ impl App {
                     thread_start_params,
                     features,
                     status_updates,
-                    Some(&app_event_tx),
+                    Some(crate::dynamic_tools::ToolOrigin::AppServer(&app_event_tx)),
                 );
                 let response = if let Some(wait) = ready
                     && !wait.await

@@ -2046,14 +2046,18 @@ async fn plugins_popup_toggle_keys_preserve_search_and_selection() {
         other => panic!("expected SetPluginEnabled event, got {other:?}"),
     }
 
-    chat.on_plugin_enabled_set(
-        cwd,
-        "plugin-drive".to_string(),
-        /*enabled*/ true,
-        Ok(()),
-    );
+    // A second row finishes while Drive's re-enable is still pending.
+    let pending =
+        chat.track_plugin_toggle(cwd.clone(), "plugin-drive".into(), /*enabled*/ true);
+    chat.on_plugin_enabled_set(cwd.clone(), "plugin-drive", Ok(Some(false)));
+    chat.on_plugin_enabled_set(cwd.clone(), "plugin-calendar", Ok(Some(false)));
+
+    // Remote sections can arrive between the two saves, rebuilding the list from the cache.
+    let before_refresh = render_bottom_popup(&chat, /*width*/ 100);
+    chat.on_plugin_remote_sections_loaded(cwd.clone(), Vec::new(), Vec::new());
 
     let popup = render_bottom_popup(&chat, /*width*/ 100);
+    assert_eq!(popup, before_refresh);
     assert_chatwidget_snapshot!("plugins_popup_toggle_refresh_preserves_search", popup);
     assert!(
         popup.lines().any(|line| line.trim() == "dr")
@@ -2061,6 +2065,17 @@ async fn plugins_popup_toggle_keys_preserve_search_and_selection() {
             && popup.contains("Tab to disable"),
         "expected the filtered plugin and search query to survive refresh, got:\n{popup}"
     );
+
+    // The disable was acknowledged, but the queued re-enable failed.
+    drop(pending);
+    chat.on_plugin_enabled_set(cwd.clone(), "plugin-drive", Err("write failed".into()));
+    let popup = render_bottom_popup(&chat, /*width*/ 100);
+    assert!(popup.contains("Tab to enable"), "{popup}");
+
+    chat.open_plugin_detail_loading_popup("Drive");
+    let loading = render_bottom_popup(&chat, /*width*/ 100);
+    chat.on_plugin_enabled_set(cwd, "plugin-calendar", Ok(Some(true)));
+    assert_eq!(render_bottom_popup(&chat, /*width*/ 100), loading);
 }
 
 #[tokio::test]
@@ -4672,7 +4687,7 @@ async fn feedback_selection_popup_snapshot() {
         std::iter::from_fn(|| rx.try_recv().ok())
             .any(|event| matches!(event, AppEvent::OpenFeedback))
     );
-    chat.open_feedback(crate::ThreadParamsMode::Embedded);
+    chat.open_feedback(crate::ThreadParamsMode::Embedded, /*share*/ None);
 
     let popup = render_bottom_popup(&chat, /*width*/ 80);
     assert_chatwidget_snapshot!("feedback_selection_popup", popup);
@@ -4684,6 +4699,7 @@ async fn cloud_feedback_requires_rendering_each_disclosure_page_before_sharing()
     let id = ThreadId::new();
     chat.thread_id = Some(id);
     chat.open_feedback_consent(
+        /*share*/ None,
         crate::app_event::FeedbackCategory::Bug,
         crate::ThreadParamsMode::Cloud,
     );
@@ -4720,11 +4736,11 @@ async fn feedback_stops_before_collecting_a_note_when_no_destination_is_availabl
 
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = None;
-    chat.open_feedback(ThreadParamsMode::Cloud);
+    chat.open_feedback(ThreadParamsMode::Cloud, /*share*/ None);
     chat.config.feedback_enabled = false;
     chat.thread_id = Some(ThreadId::new());
-    chat.open_feedback(ThreadParamsMode::Cloud);
-    chat.open_feedback(ThreadParamsMode::Remote);
+    chat.open_feedback(ThreadParamsMode::Cloud, /*share*/ None);
+    chat.open_feedback(ThreadParamsMode::Remote, /*share*/ None);
 
     assert!(chat.bottom_pane.no_modal_or_popup_active());
     let messages = lines_to_single_string(&drain_insert_history(&mut rx).concat());
@@ -4739,10 +4755,24 @@ async fn feedback_stops_before_collecting_a_note_when_no_destination_is_availabl
 
 #[tokio::test]
 async fn feedback_upload_consent_popup_snapshot() {
-    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    use crate::app_event::FeedbackConsent;
+    use crate::app_event::FeedbackDestination;
 
+    let (mut chat, mut rx, _) = make_chatwidget_manual(/*model_override*/ None).await;
+    let target = crate::app_event::FeedbackShareTarget {
+        thread_id: ThreadId::new(),
+        turn_id: "turn-1".into(),
+        share: codex_app_server_protocol::FeedbackModelRequestShare {
+            user_id: "user".into(),
+            chatgpt_account_id: "workspace".into(),
+        },
+    };
+    chat.open_feedback(crate::ThreadParamsMode::Embedded, Some(target.clone()));
+    chat.turn_lifecycle.last_turn_id = Some("turn-2".into());
+    chat.handle_key_event(KeyCode::Char('1').into());
+    assert_matches!(rx.try_recv(), Ok(AppEvent::OpenFeedbackConsent { share: Some(pin), .. }) if pin == target);
     chat.show_selection_view(crate::bottom_pane::feedback_consent_params(
-        chat.app_event_tx.clone(),
+        Some(target.clone()),
         crate::app_event::FeedbackCategory::Bug,
         chat.current_rollout_path.clone(),
         Some("auto-review-rollout-thread-1.jsonl".to_string()),
@@ -4757,6 +4787,27 @@ async fn feedback_upload_consent_popup_snapshot() {
 
     let popup = render_bottom_popup(&chat, /*width*/ 80);
     assert_chatwidget_snapshot!("feedback_upload_consent_popup", popup);
+    chat.handle_key_event(KeyCode::Char('2').into());
+    assert_matches!(
+        rx.try_recv(),
+        Ok(AppEvent::OpenFeedbackNote {
+            consent: FeedbackConsent::NoteOnly,
+            share: None,
+            ..
+        })
+    );
+    chat.open_feedback_note(
+        crate::app_event::FeedbackCategory::Bug,
+        FeedbackConsent::SessionLogs,
+        Some(target.clone()),
+        crate::bottom_pane::FeedbackAudience::External,
+        /*can_save*/ true,
+    );
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert_matches!(rx.try_recv(), Ok(AppEvent::SubmitFeedback {
+        consent: FeedbackConsent::SessionLogs,
+        destination: FeedbackDestination::OpenAi(Some(pin)), ..
+    }) if pin == target);
 }
 
 #[tokio::test]
@@ -4764,7 +4815,7 @@ async fn feedback_good_result_consent_popup_includes_connectivity_diagnostics_fi
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 
     chat.show_selection_view(crate::bottom_pane::feedback_consent_params(
-        chat.app_event_tx.clone(),
+        /*share*/ None,
         crate::app_event::FeedbackCategory::GoodResult,
         chat.current_rollout_path.clone(),
         Some("auto-review-rollout-thread-1.jsonl".to_string()),

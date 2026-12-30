@@ -43,7 +43,7 @@ use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
-use eventsource_stream::Eventsource;
+use eventsource_stream2::Eventsource;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
@@ -368,7 +368,7 @@ impl AgentMessageBoard for RemoteAgentMessageBoard {
 pub struct BoardNotifications {
     caller: ThreadId,
     turn_id: String,
-    stream: BoxStream<'static, Result<eventsource_stream::Event>>,
+    stream: BoxStream<'static, Result<eventsource_stream2::Event>>,
 }
 
 impl BoardNotifications {

@@ -5,12 +5,14 @@ use super::AppServerSession;
 use super::DocumentSource;
 use super::PaneFocus;
 use super::SidebarContent;
+use super::desktop_request::DesktopPreview;
 use super::desktop_request::DesktopRequest;
 use crate::clipboard_copy::CopyFormat;
 use crate::clipboard_copy::CopyStatus;
 use crate::clipboard_copy::worker::CopyResult;
 use crate::footer_hint::Hint;
 use crate::footer_hint::HintFocus;
+use crate::key_hint::KeyBindingListExt;
 use crate::key_hint::plain;
 use crate::keymap::KeymapContext;
 use crate::keymap::ListAction;
@@ -33,6 +35,8 @@ use std::time::Instant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) enum FileAction {
     Desktop(LocalFile, Action),
+    OpenEntry(usize),
+    Back,
     CopyPath,
     TogglePath,
 }
@@ -94,20 +98,41 @@ impl App {
         server: &AppServerSession,
         choice: FileAction,
     ) {
-        let pane = self.sidebar_mut();
-        let Some(content @ SidebarContent::Document(_)) = pane.visible_content() else {
+        let Some(parent) = self.sidebar_parent() else {
             return;
         };
-        let Some(doc) = pane.active_document() else {
+        let tx = self.app_event_tx.clone();
+        let pane = self.sidebar_mut();
+        let Some(content @ SidebarContent::Document(id)) = pane.visible_content() else {
+            return;
+        };
+        let Some(doc) = pane.documents.get_mut(&id) else {
             return;
         };
         if !doc.path_actions_available()
-            || (doc.path_actions.scroll.is_some() && matches!(choice, FileAction::Desktop(..)))
+            || (doc.path_actions.scroll.is_some()
+                && matches!(
+                    choice,
+                    FileAction::Desktop(..) | FileAction::OpenEntry(_) | FileAction::Back
+                ))
             || doc.backend != server.backend_id()
         {
             return;
         }
         match choice {
+            FileAction::OpenEntry(_) | FileAction::Back => {
+                match doc.navigate(choice, &mut pane.opened_files) {
+                    Ok(true) => {
+                        doc.subscribe(id, parent, server, tx);
+                        pane.tabs_revision += 1;
+                    }
+                    Ok(false) => return,
+                    Err(error) => {
+                        self.chat_widget.add_error_message(error.to_string());
+                        return;
+                    }
+                }
+            }
             FileAction::CopyPath => {
                 let result = tui.copy_transcript_selection(
                     &doc.path.inferred_native_path_string(),
@@ -126,28 +151,38 @@ impl App {
                 let DocumentSource::File {
                     thread,
                     ref original_path,
+                    cloud_root: None,
                 } = doc.source
                 else {
                     return;
                 };
                 let path = doc.path.clone();
                 let original = original_path.clone();
-                let backend = doc.backend;
                 if doc.path_actions.local_file != Some(file)
                     || doc.path_actions.desktop.is_pending()
-                    || self.reconnect.offline
-                    || self.app_server_target.uses_remote_workspace()
-                    || self.thread_backend_id(thread) != Some(backend)
-                    || !crate::projectless::has_only_local_environments(&self.environment_manager)
-                    || !server.can_use_local_desktop()
+                    || !self.can_open_on_desktop(server, thread)
                 {
                     return;
                 }
                 let Some(doc) = self.sidebar_mut().active_document() else {
                     return;
                 };
-                doc.path_actions.desktop =
-                    DesktopRequest::start(tui, server, thread, original, path, file, action);
+                let preview = DesktopPreview {
+                    file,
+                    #[cfg(target_os = "macos")]
+                    selected_entry: doc.directory().and_then(|dir| {
+                        dir.visible_entry(dir.choice).map(|(_, name)| name.clone())
+                    }),
+                };
+                doc.path_actions.desktop = DesktopRequest::start(
+                    tui,
+                    server,
+                    thread,
+                    original,
+                    path,
+                    Some(preview),
+                    action,
+                );
             }
         }
         self.sidebar_mut().show(content, PaneFocus::Sidebar);
@@ -176,17 +211,31 @@ impl PathActions {
             })
     }
 
+    pub(in crate::app) fn can_reveal_folder(&self) -> bool {
+        !self.awaiting_paint
+            && self.local_file.is_some_and(LocalFile::is_folder)
+            && self.desktop_actions().next().is_some()
+    }
+
     pub(in crate::app) fn desktop_key(
         &self,
         key: KeyEvent,
         keymap: &RuntimeKeymap,
     ) -> Option<FileAction> {
-        if self.awaiting_paint || key.kind != KeyEventKind::Press {
+        if self.awaiting_paint
+            || key.kind != KeyEventKind::Press
+            || (self.local_file.is_some_and(LocalFile::is_folder)
+                && keymap.list.action_for(key).is_some())
+        {
             return None;
         }
         self.desktop_actions().find_map(|(ch, _, action)| {
-            (plain(KeyCode::Char(ch)).is_press(key) && available(keymap)(key.code))
-                .then_some(action)
+            let pressed = if self.local_file.is_some_and(LocalFile::is_folder) {
+                keymap.list.reveal_in_file_manager.is_pressed(key)
+            } else {
+                plain(KeyCode::Char(ch)).is_press(key) && available(keymap)(key.code)
+            };
+            pressed.then_some(action)
         })
     }
 
@@ -259,10 +308,20 @@ impl PathActions {
         base: Vec<Hint<FileAction>>,
         area: Rect,
         max_rows: usize,
+        keymap: &RuntimeKeymap,
         available: impl Fn(KeyCode) -> bool,
         focus: HintFocus,
     ) -> Vec<Line<'static>> {
-        let mut base = base.into_iter();
+        let mut base = base.into_iter().peekable();
+        let back = base.next_if(|hint| {
+            matches!(
+                hint,
+                Hint::Button {
+                    action: FileAction::Back,
+                    ..
+                }
+            )
+        });
         let feedback = self.feedback_hint().map(Hint::Status);
         // A long error needs its own row. Temporarily replace the close hint so
         // both path buttons still fit at the minimum sidebar width.
@@ -274,11 +333,14 @@ impl PathActions {
             before_focus: true,
         };
         let desktop = self.desktop_actions().map(|(ch, label, action)| {
-            button(
-                available(KeyCode::Char(ch)).then(|| ch.to_string()),
-                label,
-                action,
-            )
+            let key = if self.local_file.is_some_and(LocalFile::is_folder) {
+                keymap
+                    .primary_hint(KeymapContext::List, "reveal_in_file_manager")
+                    .map(crate::key_hint::ShortcutHint::display_label)
+            } else {
+                available(KeyCode::Char(ch)).then(|| ch.to_string())
+            };
+            button(key, label, action)
         });
         let showing = self.scroll.is_some();
         let copy = ('c', "copy path", FileAction::CopyPath);
@@ -307,8 +369,9 @@ impl PathActions {
         } else {
             (None, feedback)
         };
-        let hints = close
+        let hints = back
             .into_iter()
+            .chain(close)
             .chain(status)
             .chain(desktop)
             .chain(paths)

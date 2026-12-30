@@ -2,13 +2,14 @@
 #![cfg(not(windows))]
 
 use super::*;
-use crate::app::owned_transcript::tests::attach_thread;
+use crate::app::owned_transcript::tests::buffer_text;
 use crate::app::test_support::enable_side_retention;
 use crate::app::test_support::side_frame;
 use crate::app::tests::make_test_app_with_channels;
 use crate::clipboard_copy::worker::PasteSource;
 use crate::history_cell::AgentMarkdownCell;
 use crate::keymap::KeymapContext;
+use crate::markdown_render::preferences;
 use codex_config::types::KeybindingSpec;
 use codex_config::types::KeybindingsSpec;
 use crossterm::event::MouseEvent;
@@ -25,8 +26,9 @@ async fn sidebar_links_restore_hidden_and_unfocused_tabs_until_a_manual_switch()
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.set_owned_screen(/*owned*/ true)?;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
-    let parent = server.start_thread(&app.config).await?.session.thread_id;
-    attach_thread(&mut app, parent);
+    let session = server.start_thread(&app.config).await?.session;
+    let parent = session.thread_id;
+    app.configure_test_session(session);
     let state = |app: &App| (app.visible_sidebar_tab(), app.panel_focus());
     let guide = app.open_preview(&mut tui, &mut server, "guide.md").await?;
     app.hide_sidebar(&mut tui, &mut server).await?;
@@ -36,9 +38,33 @@ async fn sidebar_links_restore_hidden_and_unfocused_tabs_until_a_manual_switch()
     let link = FileLink {
         path: "guide.md".into(),
         location: None,
+        environment: None,
     };
-    app.open_document(&mut tui, &mut server, parent, link)
-        .await?;
+    // The failed desktop request already queued its fallback before the next click.
+    assert!(app.document_request_is_current(&tui, &server, parent, parent));
+    let old = tokio::spawn(async {}).id();
+    let current = tokio::spawn(async {});
+    let current_id = current.id();
+    app.sidebar_mut().desktop_click = Some(tokio_util::task::AbortOnDropHandle::new(current));
+    let stale = AppEvent::OpenSidebarDocument {
+        fallback_for: Some(old),
+        backend_id: server.backend_id(),
+        focused_thread: parent,
+        source: parent,
+        link: link.clone(),
+    };
+    Box::pin(app.handle_event(&mut tui, &mut server, stale)).await?;
+    assert_eq!(
+        app.sidebar()
+            .unwrap()
+            .desktop_click
+            .as_ref()
+            .unwrap()
+            .abort_handle()
+            .id(),
+        current_id
+    );
+    app.open_document(&tui, &server, parent, link);
     let leader = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
     for key in [leader, KeyCode::Char('o').into()] {
         Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(key))).await?;
@@ -90,7 +116,10 @@ async fn sidebar_links_restore_hidden_and_unfocused_tabs_until_a_manual_switch()
         .await?;
     app.activate_sidebar_tab(&mut tui, &mut server, notes)
         .await?;
-    app.close_sidebar_tab(&mut tui, &mut server, notes).await?;
+    // The default Close Tab chord also works when there is no side chat.
+    for key in [leader, KeyCode::Char('w').into()] {
+        Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(key))).await?;
+    }
     assert_eq!(state(&app), (Some(guide), Some(PaneFocus::Sidebar)));
     app.zoomed_thread = Some(parent);
     let notes = app.open_preview(&mut tui, &mut server, "notes.md").await?;
@@ -127,8 +156,9 @@ async fn document_preview_scenario() -> Result<()> {
     app.config.cwd =
         codex_utils_absolute_path::AbsolutePathBuf::try_from(dir.path().canonicalize()?)?;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
-    let parent = server.start_thread(&app.config).await?.session.thread_id;
-    attach_thread(&mut app, parent);
+    let session = server.start_thread(&app.config).await?.session;
+    let parent = session.thread_id;
+    app.configure_test_session(session);
     app.transcript_cells = vec![Arc::new(AgentMarkdownCell::new(
         "[Guide](./guide.md)".into(),
         dir.path(),
@@ -180,7 +210,7 @@ async fn document_preview_scenario() -> Result<()> {
     app.local_settings.tui.keymap.list.cancel =
         Some(KeybindingsSpec::One(KeybindingSpec("ctrl-x q".into())));
     enable_side_retention(&mut app)?;
-    crate::markdown_render::preferences::set_document_links(/*enabled*/ true);
+    preferences::set_document_links(preferences::DocumentLinks::Local);
     let enabled = side_frame(&mut app, &mut tui, size)?;
     assert!(!enabled.contains("guide.md"));
     let press = link_press(&enabled, "Guide");
@@ -272,9 +302,9 @@ async fn document_preview_scenario() -> Result<()> {
     let path = FileLink {
         path: "guide.md".into(),
         location: None,
+        environment: None,
     };
-    app.open_document(&mut tui, &mut server, parent, path.clone())
-        .await?;
+    app.open_document(&tui, &server, parent, path.clone());
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
     let mut other_backend =
         Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
@@ -469,7 +499,7 @@ async fn document_preview_scenario() -> Result<()> {
     let end = side_frame(&mut app, &mut tui, size)?;
     assert!(end.contains("Last section."), "{end}");
 
-    std::fs::write(dir.path().join("notes.md"), "# Notes")?;
+    std::fs::write(dir.path().join("notes.md"), "# Notes\n\n[Browse](./docs)")?;
     Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Tab.into())))
         .await?;
     side_frame(&mut app, &mut tui, size)?;
@@ -517,6 +547,128 @@ async fn document_preview_scenario() -> Result<()> {
         "{two}"
     );
     assert!(two.contains("# Notes"), "{two}");
+
+    // A row is a literal filename, even when an independent preview points to the old parent.
+    let docs = dir.path().join("docs");
+    let listed = docs.join("examples.v1");
+    let name = "docs/examples.v1/a #1.rs";
+    let child = dir.path().join(name);
+    std::fs::create_dir_all(docs.join("empty"))?;
+    std::fs::create_dir(&listed)?;
+    std::fs::write(&child, "old contents")?;
+    let tab = app.open_preview(&mut tui, &mut server, name).await?;
+    Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await)).await?;
+    app.return_from_sidebar_link(&mut tui, &mut server, PaneFocus::Sidebar)
+        .await?;
+    std::fs::rename(&listed, dir.path().join("old"))?;
+    std::fs::create_dir(&listed)?;
+    std::fs::write(&child, [0xff])?;
+    let click = async |app: &mut App, tui: &mut _, server: &mut _, label: &str| -> Result<()> {
+        let press = link_press(&side_frame(app, tui, size)?, label);
+        for kind in [press.kind, MouseEventKind::Up(MouseButton::Left)] {
+            let event = TuiEvent::Mouse(MouseEvent { kind, ..press });
+            Box::pin(app.handle_tui_event(tui, server, event)).await?;
+        }
+        Ok(())
+    };
+    click(&mut app, &mut tui, &mut server, "Browse").await?;
+    Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await)).await?;
+    side_frame(&mut app, &mut tui, size)?;
+    let sidebar = app.conversation_frame.panel_area().unwrap();
+    let rows = (sidebar.y..sidebar.bottom())
+        .map(|row| visible_sidebar_row(&tui, sidebar, row))
+        .filter(|line| line.contains('▸'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    insta::assert_snapshot!(rows, @"
+    › ▸ empty
+    ▸ examples.v1
+    ");
+    let browsing = app.visible_sidebar_tab();
+    let tab_count = app.sidebar().unwrap().documents.len();
+    app.focus_workspace_composer(&mut tui);
+    click(&mut app, &mut tui, &mut server, "examples.v1").await?;
+    Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await)).await?;
+    assert!(side_frame(&mut app, &mut tui, size)?.contains("› · a #1.rs"));
+    assert_eq!(app.visible_sidebar_tab(), browsing);
+    let footer = visible_sidebar_row(&tui, sidebar, sidebar.bottom() - 2);
+    insta::assert_snapshot!(footer, @"⌫ back · enter open · c copy path");
+    let enter = KeyCode::Enter.into();
+    Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(enter))).await?;
+    // A terminal can send another plain Enter while the selected entry is opening.
+    assert!(app.route_key_chord_event(&mut tui, enter).is_none());
+    Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await)).await?;
+    assert!(side_frame(&mut app, &mut tui, size)?.contains("No preview available"));
+    assert_eq!(app.visible_sidebar_tab(), browsing);
+    assert_eq!(app.sidebar().unwrap().documents.len(), tab_count);
+
+    // A refresh can already be queued when the tab rejects the previous result.
+    let refresh = app
+        .sidebar_mut()
+        .active_document()
+        .unwrap()
+        .watch
+        .as_ref()
+        .unwrap()
+        .refresh
+        .clone();
+    for (contents, reason) in [
+        (vec![0xff], "No preview available"),
+        ("x\n".repeat(10_001).into_bytes(), "10000 lines"),
+        (vec![b'x'; 1024 * 1024 + 1], "1 MiB"),
+    ] {
+        std::fs::write(&child, contents)?;
+        refresh.send(())?;
+        let rejected = next_document_event(false).await;
+        let saved = docs.join("saved");
+        std::fs::rename(&listed, &saved)?;
+        std::fs::create_dir(&listed)?;
+        std::fs::write(&child, "unrelated file")?;
+        refresh.send(())?;
+        let retry = next_document_event(false).await;
+        Box::pin(app.handle_event(&mut tui, &mut server, rejected)).await?;
+        let screen = side_frame(&mut app, &mut tui, size)?;
+        assert!(screen.contains(reason), "{screen}");
+        Box::pin(app.handle_event(&mut tui, &mut server, retry)).await?;
+        assert!(side_frame(&mut app, &mut tui, size)?.contains("Folder changed"));
+        std::fs::remove_dir_all(&listed)?;
+        std::fs::rename(&saved, &listed)?;
+    }
+    std::fs::write(&child, "fn example() {}")?;
+    refresh.send(())?;
+    Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await)).await?;
+    let file = side_frame(&mut app, &mut tui, size)?;
+    assert!(file.contains("fn example()"), "{file}");
+    // Back keeps the tab ID, but a late file result must not replace the folder.
+    refresh.send(())?;
+    let late_file = next_document_event(false).await;
+    drop(refresh);
+    std::fs::write(listed.join("0.txt"), "")?;
+    let back = KeyCode::Backspace.into();
+    Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(back))).await?;
+    assert!(app.route_key_chord_event(&mut tui, back).is_none());
+    assert!(side_frame(&mut app, &mut tui, size)?.contains("Opening…"));
+    Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await)).await?;
+    Box::pin(app.handle_event(&mut tui, &mut server, late_file)).await?;
+    let folder = side_frame(&mut app, &mut tui, size)?;
+    assert!(
+        folder.contains("· 0.txt") && folder.contains("› · a #1.rs"),
+        "{folder}"
+    );
+    assert_eq!(app.visible_sidebar_tab(), browsing);
+    click(&mut app, &mut tui, &mut server, "⌫ back").await?;
+    Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await)).await?;
+    assert!(side_frame(&mut app, &mut tui, size)?.contains("› ▸ examples.v1"));
+    assert_eq!(app.panel_focus(), Some(PaneFocus::Sidebar));
+    assert_eq!(app.visible_sidebar_tab(), browsing);
+    app.close_sidebar_tab(&mut tui, &mut server, tab).await?;
+    // At the linked root Backspace stops, and the configured list cancel still closes the tab.
+    for key in [back, KeyCode::Esc.into(), prefix, KeyCode::Char('q').into()] {
+        assert_eq!(app.visible_sidebar_tab(), browsing);
+        Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(key))).await?;
+    }
+    assert!(side_frame(&mut app, &mut tui, size)?.contains("# Notes"));
+
     Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into())))
         .await?;
     let returned = side_frame(&mut app, &mut tui, size)?;
@@ -538,20 +690,19 @@ async fn document_preview_scenario() -> Result<()> {
         )),
     ))
     .await?;
-    app.open_document(&mut tui, &mut server, parent, path)
-        .await?;
+    app.open_document(&tui, &server, parent, path);
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
     assert_eq!(app.sidebar().unwrap().documents.len(), 1);
     app.open_document(
-        &mut tui,
-        &mut server,
+        &tui,
+        &server,
         parent,
         FileLink {
             path: "closed.md".into(),
             location: None,
+            environment: None,
         },
-    )
-    .await?;
+    );
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
     // A closed tab can cancel its read. Hold an already completed result to test late dispatch.
     let closed_document_result = next_document_event(false).await;
@@ -575,15 +726,15 @@ async fn document_preview_scenario() -> Result<()> {
     )?;
     for location in [None, Some(SourceLocation::single(/*line*/ 3, Some(5)))] {
         app.open_document(
-            &mut tui,
-            &mut server,
+            &tui,
+            &server,
             parent,
             FileLink {
                 path: "./main.rs".into(),
                 location,
+                environment: None,
             },
-        )
-        .await?;
+        );
         Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
         if location.is_none() {
             Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await))
@@ -612,14 +763,16 @@ async fn document_preview_scenario() -> Result<()> {
         .join("\n");
     insta::assert_snapshot!(preview, @"
     guide.md       ×   main.rs        ×                        +  ›
-    3 let value = 3;                                               ↑
+    1 // first
+    2 // second
+    3 let value = 3;
     esc clear highlight · c copy path · p show path · ↑/↓ read
     f3 find · Tab link · f8 select
     ");
     let panel = app.conversation_frame.panel_area().unwrap();
     let buffer = tui.terminal.previous_buffer();
-    let target_cell = &buffer[(panel.x + 7, panel.y + 1)];
-    let adjacent = &buffer[(panel.x + 8, panel.y + 1)];
+    let target_cell = &buffer[(panel.x + 7, panel.y + 3)];
+    let adjacent = &buffer[(panel.x + 8, panel.y + 3)];
     assert_eq!(target_cell.symbol(), "v");
     assert_ne!(
         target_cell
@@ -642,15 +795,14 @@ async fn document_preview_scenario() -> Result<()> {
         .unwrap();
     assert!(view.begin_select_mode(cells));
     let range = crate::markdown_render::sidebar_file_link("./main.rs#L1-L2").unwrap();
-    app.open_document(&mut tui, &mut server, parent, range)
-        .await?;
+    app.open_document(&tui, &server, parent, range);
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
     assert_eq!(app.sidebar().unwrap().documents.len(), 2);
     let doc = app.sidebar_mut().documents.get_mut(&id).unwrap();
     assert!(!doc.reader().unwrap().0.has_active_interaction());
     let lines = |doc: &Document| match &doc.state {
         State::Ready {
-            target: Some(target),
+            target: Some(DocumentTarget::Source(target)),
             ..
         } => target.first_line..=target.last_line,
         _ => panic!("expected highlighted source"),
@@ -686,15 +838,15 @@ async fn document_preview_scenario() -> Result<()> {
         ));
     image::RgbImage::new(24, 16).save(dir.path().join("figure.png"))?;
     app.open_document(
-        &mut tui,
-        &mut server,
+        &tui,
+        &server,
         parent,
         FileLink {
             path: "figure.png".into(),
             location: None,
+            environment: None,
         },
-    )
-    .await?;
+    );
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await)).await?;
     let image = side_frame(&mut app, &mut tui, Size::new(160, 15))?;
@@ -744,15 +896,15 @@ async fn document_preview_scenario() -> Result<()> {
         .set_local_file(/*file*/ None);
     assert_eq!(app.sidebar().unwrap().documents.len(), 2);
     app.open_document(
-        &mut tui,
-        &mut server,
+        &tui,
+        &server,
         parent,
         FileLink {
             path: "notes.md".into(),
             location: None,
+            environment: None,
         },
-    )
-    .await?;
+    );
     app.overlay = Some(crate::pager_overlay::Overlay::Transcript(
         crate::pager_overlay::TranscriptOverlay::new(Vec::new(), app.keymap.pager.clone()),
     ));
@@ -769,15 +921,15 @@ size 123
 ",
     )?;
     app.open_document(
-        &mut tui,
-        &mut server,
+        &tui,
+        &server,
         parent,
         FileLink {
             path: "pointer.png".into(),
             location: None,
+            environment: None,
         },
-    )
-    .await?;
+    );
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await)).await?;
     let pointer = side_frame(&mut app, &mut tui, Size::new(200, 15))?;
@@ -822,16 +974,16 @@ size 123
             dir.path().join(directory).join("shared/guide.md"),
             "# Guide",
         )?;
-        Box::pin(app.open_document(
-            &mut tui,
-            &mut server,
+        app.open_document(
+            &tui,
+            &server,
             parent,
             FileLink {
                 path: format!("{directory}/shared/guide.md"),
                 location: None,
+                environment: None,
             },
-        ))
-        .await?;
+        );
         Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
         Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await)).await?;
     }
@@ -868,16 +1020,16 @@ size 123
             dir.path().join(directory).join("guide.md"),
             format!("{long_file}Original ending."),
         )?;
-        Box::pin(app.open_document(
-            &mut tui,
-            &mut server,
+        app.open_document(
+            &tui,
+            &server,
             parent,
             FileLink {
                 path: format!("{directory}/guide.md"),
                 location: None,
+                environment: None,
             },
-        ))
-        .await?;
+        );
         Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
         Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await)).await?;
     }
@@ -888,25 +1040,6 @@ size 123
         .expect("tab strip");
     let narrow_labels = visible_sidebar_row(&tui, strip, strip.y);
     insta::assert_snapshot!(narrow_labels, @"‹  2:f…ld/g…d ×            +  ›");
-    // If resolution itself fails, there is no new tab in which to show the path.
-    let tab_count = app.sidebar().unwrap().documents.len();
-    app.open_document(
-        &mut tui,
-        &mut server,
-        parent,
-        FileLink {
-            path: "~/notes.md".into(),
-            location: None,
-        },
-    )
-    .await?;
-    Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
-    assert_eq!(app.sidebar().unwrap().documents.len(), tab_count);
-    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
-        matches!(event, AppEvent::InsertHistoryCell(cell) if cell.display_lines(/*width*/ 120).iter()
-            .any(|line| line.to_string().contains("Could not open ~/notes.md:")))
-    }));
-
     // Replace the file like an editor doing an atomic save. The new last line should
     // appear in the still-open tab without reopening the file or jumping to the top.
     app.sidebar_mut()
@@ -917,26 +1050,54 @@ size 123
         .0
         .jump_to_latest();
     assert!(side_frame(&mut app, &mut tui, size)?.contains("Original ending."));
-    let mut wait_for_preview =
-        async |app: &mut App, tui: &mut tui::Tui, server: &mut AppServerSession, text: &str| {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                loop {
-                    tokio::select! {
-                        Some(event) = server.next_event() => {
-                            Box::pin(app.handle_app_server_event(server, event.event)).await;
-                        }
-                        Some(event @ AppEvent::SidebarDocumentLoaded { .. }) = events.recv() => {
-                            Box::pin(app.handle_event(tui, server, event)).await?;
-                            if side_frame(app, tui, size)?.contains(text) {
-                                return Ok::<_, color_eyre::Report>(());
-                            }
-                        }
-                    }
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("open preview did not show {text:?}"))
-        };
+    // A stale folder link must leave the file tab, scroll position and watch intact.
+    let live = app.visible_sidebar_tab().unwrap();
+    let live_request = app
+        .focused_document()
+        .unwrap()
+        .watch
+        .as_ref()
+        .unwrap()
+        .request;
+    let stale =
+        crate::markdown_render::sidebar_file_link("./feature-beta-build/guide.md/").unwrap();
+    app.open_document(&tui, &server, parent, stale);
+    Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
+    Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await)).await?;
+    let stale = app.visible_sidebar_tab().unwrap();
+    assert_ne!(stale, live);
+    app.close_sidebar_tab(&mut tui, &mut server, stale).await?;
+    assert_eq!(app.visible_sidebar_tab(), Some(live));
+    assert_eq!(
+        app.focused_document()
+            .unwrap()
+            .watch
+            .as_ref()
+            .unwrap()
+            .request,
+        live_request
+    );
+    assert!(side_frame(&mut app, &mut tui, size)?.contains("Original ending."));
+    // If resolution itself fails, there is no new tab in which to show the path.
+    let tab_count = app.sidebar().unwrap().documents.len();
+    app.open_document(
+        &tui,
+        &server,
+        parent,
+        FileLink {
+            path: "~/notes.md".into(),
+            location: None,
+            environment: None,
+        },
+    );
+    Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
+    assert_eq!(app.sidebar().unwrap().documents.len(), tab_count);
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(event, AppEvent::InsertHistoryCell(cell) if cell.display_lines(/*width*/ 120).iter()
+            .any(|line| line.to_string().contains("Could not open ~/notes.md:")))
+    }));
+
+    let mut wait_for_preview = preview_waiter(&mut events, size);
     let directory = dir.path().join("feature-beta-build");
     let saved = tempfile::NamedTempFile::new_in(dir.path())?;
     std::fs::write(saved.path(), format!("{long_file}Updated ending."))?;
@@ -1081,8 +1242,154 @@ size 123
     side_frame(&mut app, &mut tui, size)?;
     assert!(tx.is_closed());
     assert_eq!(shortcuts(&app), [true, true]);
+
     server.shutdown().await?;
     Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_retry_symlink_updates_and_matching_tabs() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let dir = tempfile::tempdir()?;
+    app.config.cwd =
+        codex_utils_absolute_path::AbsolutePathBuf::try_from(dir.path().canonicalize()?)?;
+    app.local_settings.tui.animations = false;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let session = Box::pin(server.start_thread(&app.config)).await?.session;
+    app.configure_test_session(session);
+    enable_side_retention(&mut app)?;
+    let size = Size::new(/*width*/ 120, /*height*/ 24);
+    let mut tui = crate::tui::test_support::make_test_tui_with_size(size)?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    side_frame(&mut app, &mut tui, size)?;
+    let links = dir.path().join("links");
+    std::fs::create_dir(&links)?;
+    let target = dir.path().join("target.txt");
+    let alias = links.join("alias.txt");
+    std::fs::write(&target, "first version")?;
+    std::os::unix::fs::symlink(&target, &alias)?;
+    let permits = server
+        .folder_reads
+        .clone()
+        .try_acquire_many_owned(server.folder_reads.available_permits() as u32)?;
+    let root = app.open_preview(&mut tui, &mut server, "links/").await?;
+    let busy = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(event @ AppEvent::SidebarDocumentLoaded { .. }) = events.recv().await {
+                break event;
+            }
+        }
+    })
+    .await?;
+    Box::pin(app.handle_event(&mut tui, &mut server, busy)).await?;
+    let doc = app.sidebar_mut().active_document().unwrap();
+    let State::Failed { error, .. } = &doc.state else {
+        panic!("expected a busy folder")
+    };
+    assert_eq!(error.to_string(), "Previews busy. Try again.");
+    let mut wait_for_preview = preview_waiter(&mut events, size);
+    // A timed-out directory worker can still hold its cancellation receiver.
+    let pending = doc.watch.as_ref().unwrap().refresh.subscribe();
+    drop(permits);
+    app.sidebar_mut()
+        .show(SidebarContent::Chooser, PaneFocus::Sidebar);
+    app.activate_sidebar_tab(&mut tui, &mut server, root)
+        .await?;
+    wait_for_preview(&mut app, &mut tui, &mut server, "· alias.txt").await?;
+    assert!(pending.has_changed().is_err());
+
+    // Escape cancels a pending desktop request before the list can close the tab.
+    let (sender, result) = oneshot::channel();
+    let doc = app.sidebar_mut().active_document().unwrap();
+    doc.path_actions.desktop = desktop_request::DesktopRequest::Pending {
+        deadline: Instant::now() + std::time::Duration::from_secs(10),
+        result,
+    };
+    let (confirmation, mut accepted) = oneshot::channel();
+    sender
+        .send(Ok(Some(crate::sidebar_file::ChooserAck {
+            accepted: confirmation,
+            status: Default::default(),
+        })))
+        .unwrap();
+    Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into())))
+        .await?;
+    assert_eq!(
+        accepted.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    );
+    assert_eq!(app.visible_sidebar_tab(), Some(root));
+
+    // Watch the target's parent across writes through both names and atomic saves.
+    app.handle_file_action(&mut tui, &server, FileAction::OpenEntry(/*index*/ 0));
+    wait_for_preview(&mut app, &mut tui, &mut server, "first version").await?;
+    std::fs::write(&target, "target edit")?;
+    wait_for_preview(&mut app, &mut tui, &mut server, "target edit").await?;
+    std::fs::write(&alias, "alias edit")?;
+    wait_for_preview(&mut app, &mut tui, &mut server, "alias edit").await?;
+    let saved = tempfile::NamedTempFile::new_in(dir.path())?;
+    std::fs::write(saved.path(), "atomic save")?;
+    saved.persist(&target)?;
+    wait_for_preview(&mut app, &mut tui, &mut server, "atomic save").await?;
+    let direct = app
+        .open_preview(&mut tui, &mut server, "links/alias.txt")
+        .await?;
+    assert_ne!(direct, root);
+    wait_for_preview(&mut app, &mut tui, &mut server, "atomic save").await?;
+    std::fs::write(&target, "direct update")?;
+    wait_for_preview(&mut app, &mut tui, &mut server, "direct update").await?;
+
+    // With two matching roots, prefer the visible one, then the first in the strip.
+    let second = app.open_preview(&mut tui, &mut server, "links/").await?;
+    assert_ne!(root, second);
+    wait_for_preview(&mut app, &mut tui, &mut server, "· alias.txt").await?;
+    app.activate_sidebar_tab(&mut tui, &mut server, root)
+        .await?;
+    app.handle_file_action(&mut tui, &server, FileAction::Back);
+    wait_for_preview(&mut app, &mut tui, &mut server, "· alias.txt").await?;
+    app.activate_sidebar_tab(&mut tui, &mut server, second)
+        .await?;
+    wait_for_preview(&mut app, &mut tui, &mut server, "· alias.txt").await?;
+    assert_eq!(
+        app.open_preview(&mut tui, &mut server, "links/").await?,
+        second
+    );
+    app.activate_sidebar_tab(&mut tui, &mut server, direct)
+        .await?;
+    assert_eq!(
+        app.open_preview(&mut tui, &mut server, "links/").await?,
+        root
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+fn preview_waiter(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    size: Size,
+) -> impl AsyncFnMut(&mut App, &mut tui::Tui, &mut AppServerSession, &str) -> Result<()> + '_ {
+    async move |app: &mut App, tui: &mut tui::Tui, server: &mut AppServerSession, text: &str| {
+        let mut screen = String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    Some(event) = server.next_event() => {
+                        Box::pin(app.handle_app_server_event(server, event.event)).await;
+                    }
+                    Some(event @ AppEvent::SidebarDocumentLoaded { .. }) = events.recv() => {
+                        Box::pin(app.handle_event(tui, server, event)).await?;
+                        screen = side_frame(app, tui, size)?;
+                        if screen.contains(text) {
+                            return Ok::<_, color_eyre::Report>(());
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("open preview did not show {text:?}: {screen}"))
+    }
 }
 
 fn visible_sidebar_row(tui: &crate::tui::Tui, sidebar: Rect, row: u16) -> String {
@@ -1142,6 +1449,7 @@ async fn binary_preview_notice_depends_on_contents() -> Result<()> {
         let preview = match decode_document(bytes.to_vec(), &path, /*location*/ None).await {
             Ok(DocumentContent::Text(text)) => format!("{name}\n{text}"),
             Ok(DocumentContent::Image(_)) => panic!("unexpected image preview for {name}"),
+            Ok(DocumentContent::Directory(..)) => panic!("unexpected folder for {name}"),
             Err(error) => {
                 ratatui::text::Text::from(open_error::lines(&path, &error, /*width*/ 24))
                     .to_string()
@@ -1230,12 +1538,314 @@ fn preview_error_keeps_the_filename_visible_in_a_narrow_pane() -> Result<()> {
     Ok(())
 }
 
+fn text_document(name: &str, target: PreviewTarget) -> Result<Document> {
+    Ok(Document::new(
+        DocumentSource::File {
+            thread: ThreadId::new(),
+            original_path: AppServerPath::from_app_server(name),
+            cloud_root: None,
+        },
+        PathUri::parse(&format!("file:///{name}"))?,
+        crate::backend_id::BackendId::new(),
+        target,
+        State::Loading(Instant::now(), /*position*/ None),
+        DocumentAccess::User,
+    ))
+}
+
+fn document_buffer(document: &mut Document, area: Rect) -> ratatui::buffer::Buffer {
+    let State::Ready {
+        view,
+        cells,
+        line_starts,
+        target,
+    } = &mut document.state
+    else {
+        panic!("expected a text preview");
+    };
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    crate::terminal_palette::with_test_palette(/*colors*/ None, || {
+        view.render_document(area, &mut buf, cells, line_starts, *target);
+    });
+    buf
+}
+
+#[test]
+fn markdown_line_jumps_follow_wrapped_content_and_survive_refresh() -> Result<()> {
+    let mut document = text_document("guide.md", PreviewTarget::Unknown)?;
+    document.loaded(Ok(DocumentContent::Text("Earlier draft".into())));
+    let source = concat!(
+        "A&NewLine;B\r\n# Guide&NewLine;&NewLine;Overview\r\n",
+        "A long **paragraph** wrapping across multiple rows in this document.\r\n",
+        "Second *line*.\r\n\r\n",
+        "### **Details**\r\n\r\n",
+        "```rust\r\nlet a = 1;\r\nlet b = 2;\r\n```\r\n",
+        "### **Details**\r\n\r\nLast section.\r\n\r\n",
+        "| | |\r\n| --- | --- |\r\n| Oslo | OS |\r\n| | |\r\n| Lima | LI |\r\n\r\n",
+        "```\r\nalpha\r\nbeta\r\ngamma\r\n```\r\n",
+        "\r\n| Route | Day | Mile | Start | End | Team | Weather |\r\n",
+        "| --- | --- | --- | --- | --- | --- | --- |\r\n",
+        "| Riverside | Monday | 10 | 08:00 | 12:00 | North | Sunny |\r\n",
+    );
+    for (line, expected) in [
+        (12, "### Details"),
+        (2, "# Guide"),
+        (3, "A long paragraph"),
+        (4, "Second line."),
+        (10, "let b = 2;"),
+        (16, ""),
+        (17, "━"),
+        (19, ""),
+        (20, "Lima"),
+        (22, "alpha"),
+        (23, "alpha"),
+        (25, "gamma"),
+        (28, "Route"),
+        (usize::MAX, "Riverside"),
+    ] {
+        document.go_to(PreviewTarget::File(Some(SourceLocation::single(
+            line, /*column*/ None,
+        ))));
+        let area = Rect::new(
+            /*x*/ 0, /*y*/ 0, /*width*/ 38, /*height*/ 5,
+        );
+        // Neither an empty file nor a non-empty revision with no displayed
+        // rows should consume the requested jump before the rewrite finishes.
+        if line == 12 {
+            for revision in ["", "  \n", "[guide]: ./guide.md\n"] {
+                document.loaded(Ok(DocumentContent::Text(revision.into())));
+                let (view, cells) = document.reader().unwrap();
+                assert!(!view.begin_select_mode(cells));
+                assert!(
+                    buffer_text(&document_buffer(&mut document, area))
+                        .trim()
+                        .is_empty()
+                );
+            }
+            document.loaded(Ok(DocumentContent::Text(source.into())));
+        }
+        let buffer = document_buffer(&mut document, area);
+        let text = buffer_text(&buffer);
+        let rows = text.lines().collect::<Vec<_>>();
+        let middle = usize::from(area.height / 2);
+        if expected.is_empty() {
+            assert_eq!(rows[middle], "");
+            assert!(
+                rows[4].contains(if line == 16 { "Oslo" } else { "Lima" }),
+                "{text}"
+            );
+        } else {
+            assert!(rows[middle].contains(expected), "line {line}: {text}");
+        }
+        let background = |row| buffer[(area.right() - 1, row)].bg;
+        assert_ne!(background(area.height / 2), background(0), "{text}");
+        if line == 16 || line == 17 {
+            assert_eq!(background(1), background(0));
+            assert_eq!(background(3), background(0));
+        }
+        if line == 2 {
+            assert_eq!(&rows[middle..], &["# Guide", "", "Overview"]);
+            assert_eq!(background(2), background(3));
+            assert_eq!(background(2), background(4));
+        }
+        if line == 3 {
+            assert_eq!(background(2), background(3));
+            assert_eq!(background(0), background(4));
+        }
+        if line == 12 {
+            assert_eq!(rows[middle + 2].trim(), "Last section.");
+        }
+        if line == 28 {
+            assert!(rows[middle].contains("Riverside"), "{text}");
+            assert_eq!(background(0), background(3));
+        }
+        if line == usize::MAX {
+            assert!(rows[middle + 1].contains("Monday"), "{text}");
+            assert_eq!(background(2), background(3));
+            // Reflow this record into separate label and value rows.
+            let narrow = Rect { width: 18, ..area };
+            document.go_to(PreviewTarget::File(Some(SourceLocation::single(
+                line, /*column*/ None,
+            ))));
+            let stacked = document_buffer(&mut document, narrow);
+            assert!(buffer_text(&stacked).contains("Monday"));
+            assert_eq!(stacked[(17, 2)].bg, stacked[(17, 4)].bg);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn markdown_jump_reflows_a_table_after_leaving_select_mode() -> Result<()> {
+    let mut document = text_document("guide.md", PreviewTarget::Unknown)?;
+    let source = concat!(
+        "| Route | Day | Mile | Start | End | Team | Weather |\n",
+        "| --- | --- | --- | --- | --- | --- | --- |\n",
+        "| Riverside | Monday | 10 | 08:00 | 12:00 | North | Sunny |\n",
+        "\n# Arrival\n\nNext stop.\n",
+    );
+    document.loaded(Ok(DocumentContent::Text(source.into())));
+    let narrow = Rect::new(
+        /*x*/ 0, /*y*/ 0, /*width*/ 38, /*height*/ 5,
+    );
+    let _ = document_buffer(&mut document, narrow);
+    let (view, cells) = document.reader().unwrap();
+    assert!(view.begin_select_mode(cells));
+    view.end_select_mode();
+
+    let wide = Rect {
+        width: 100,
+        ..narrow
+    };
+    let _ = document_buffer(&mut document, wide);
+    document.go_to(PreviewTarget::File(Some(SourceLocation::single(
+        /*line*/ 5, /*column*/ None,
+    ))));
+    let text = buffer_text(&document_buffer(&mut document, wide));
+    assert_eq!(text.lines().nth(2), Some("# Arrival"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn markdown_jumps_follow_verbatim_mermaid_and_math_lines() -> Result<()> {
+    let area = Rect::new(
+        /*x*/ 0, /*y*/ 0, /*width*/ 38, /*height*/ 3,
+    );
+    let mermaid = "```mermaid\nflowchart TD\nP --> Q\nA[(Database)]\n```\n\nEnd";
+    for (source, line, expected) in [
+        (mermaid, 2, "flowchart TD"),
+        (mermaid, 4, "A[(Database)]"),
+        ("$$\r\nx\r\ny\r\n# Details\r\nEnd", 4, "# Details"),
+    ] {
+        let location = SourceLocation::single(line, /*column*/ None);
+        let mut document = text_document("guide.md", PreviewTarget::File(Some(location)))?;
+        document.loaded(Ok(DocumentContent::Text(source.into())));
+        let buffer = document_buffer(&mut document, area);
+        let text = buffer_text(&buffer);
+        assert_eq!(text.lines().nth(1).map(str::trim), Some(expected), "{text}");
+        assert_ne!(buffer[(37, 1)].bg, buffer[(37, 0)].bg);
+        assert_eq!(buffer[(37, 2)].bg, buffer[(37, 0)].bg);
+    }
+    Ok(())
+}
+
+#[test]
+fn markdown_jump_preserves_blank_html_lines_and_standalone_list_markers() -> Result<()> {
+    let area = Rect::new(
+        /*x*/ 0, /*y*/ 0, /*width*/ 20, /*height*/ 3,
+    );
+    let location = SourceLocation::single(/*line*/ 3, /*column*/ None);
+    for source in [
+        "<pre>\nalpha\n\nbeta\n</pre>",
+        "Intro\n\n-\n  - child\n\nEnd",
+    ] {
+        let mut document = text_document("guide.md", PreviewTarget::File(Some(location)))?;
+        document.loaded(Ok(DocumentContent::Text(source.into())));
+        let buffer = document_buffer(&mut document, area);
+        let text = buffer_text(&buffer);
+        if source.starts_with("<pre>") {
+            assert_eq!(text, "alpha\n\nbeta");
+        } else {
+            let rows = text.lines().collect::<Vec<_>>();
+            assert!(matches!(rows[1].trim(), "•" | "-"), "{text}");
+            assert!(rows[2].contains("child"), "{text}");
+        }
+        assert_ne!(buffer[(19, 1)].bg, buffer[(19, 0)].bg);
+        assert_eq!(buffer[(19, 2)].bg, buffer[(19, 0)].bg);
+    }
+    Ok(())
+}
+
+#[test]
+fn source_line_jumps_center_the_wrapped_row_once() -> Result<()> {
+    let link = |dest| {
+        crate::markdown_render::sidebar_file_link(dest)
+            .unwrap()
+            .target()
+    };
+    let mut document = text_document("example.txt", link("example.txt:6:12"))?;
+    document.loaded(Ok(DocumentContent::Text(
+        "one\ntwo\nthree\nfour\nfive\n0123456789target\nseven\neight\nnine\nten".into(),
+    )));
+    let area = Rect::new(
+        /*x*/ 0, /*y*/ 0, /*width*/ 10, /*height*/ 5,
+    );
+    // Relative input cannot move an unmeasured viewport.
+    let keymap = RuntimeKeymap::defaults();
+    let (view, cells) = document.reader().unwrap();
+    assert!(view.navigate_pager(KeyCode::Down.into(), cells, &keymap.pager));
+    assert_eq!(
+        buffer_text(&document_buffer(&mut document, area)),
+        "five\n0123456789\ntarget\nseven\neight"
+    );
+    let (view, cells) = document.reader().unwrap();
+    view.scroll(cells, /*rows*/ 1);
+    assert_eq!(
+        buffer_text(&document_buffer(&mut document, area)),
+        "0123456789\ntarget\nseven\neight\nnine"
+    );
+
+    for (dest, expected) in [
+        ("example.txt:6", "four\nfive\n0123456789\ntarget\nseven"),
+        (
+            "example.txt#L6-L6",
+            "five\n0123456789\ntarget\nseven\neight",
+        ),
+        ("example.txt#L5-L6", "four\nfive\n0123456789\ntarget\nseven"),
+        (
+            "example.txt#L6C2-L6C14",
+            "five\n0123456789\ntarget\nseven\neight",
+        ),
+        (
+            "example.txt#L4C1-L6C2",
+            "three\nfour\nfive\n0123456789\ntarget",
+        ),
+        ("example.txt:1", "one\ntwo\nthree\nfour\nfive"),
+        ("example.txt:10", "target\nseven\neight\nnine\nten"),
+    ] {
+        document.go_to(link(dest));
+        assert_eq!(
+            buffer_text(&document_buffer(&mut document, area)),
+            expected,
+            "{dest}"
+        );
+    }
+    // An input event can arrive between a live-tab jump and the next draw.
+    document.go_to(link("example.txt:6:12"));
+    document.reader().unwrap().0.begin_search();
+    let _ = document_buffer(&mut document, area);
+    let (view, cells) = document.reader().unwrap();
+    view.scroll(cells, /*rows*/ 1);
+    assert_eq!(
+        buffer_text(&document_buffer(&mut document, area)),
+        "0123456789\ntarget\nseven\neight\nnine"
+    );
+    document.reader().unwrap().0.cancel_search();
+    assert_eq!(
+        buffer_text(&document_buffer(&mut document, area)),
+        "five\n0123456789\ntarget\nseven\neight"
+    );
+    for (key, expected) in [
+        (KeyCode::Home, "one\ntwo\nthree\nfour\nfive"),
+        (KeyCode::End, "target\nseven\neight\nnine\nten"),
+        (KeyCode::Down, "0123456789\ntarget\nseven\neight\nnine"),
+        (KeyCode::Up, "four\nfive\n0123456789\ntarget\nseven"),
+    ] {
+        document.go_to(link("example.txt:6:12"));
+        let (view, cells) = document.reader().unwrap();
+        assert!(view.navigate_pager(key.into(), cells, &keymap.pager));
+        assert_eq!(buffer_text(&document_buffer(&mut document, area)), expected);
+    }
+    Ok(())
+}
+
 #[test]
 fn file_ranges_clamp_to_source_and_keep_grapheme_offsets() {
     let source = "abc\r\ne\u{301}x\r\nlast";
     for (dest, expected) in [
-        ("f.rs:2:2-99:8", (2..=3, 4, true)),
-        ("f.rs#L99-L101", (3..=3, 9, false)),
+        ("f.rs:2:2-99:8", (2..=3, 4, usize::MAX, true)),
+        ("f.rs#L99-L101", (3..=3, 9, usize::MAX, false)),
+        ("f.rs#L1C2-L2C2", (1..=2, 1, 4, true)),
     ] {
         let location = crate::markdown_render::sidebar_file_link(dest)
             .unwrap()
@@ -1243,7 +1853,10 @@ fn file_ranges_clamp_to_source_and_keep_grapheme_offsets() {
             .unwrap();
         let target = source_target(source, &[0, 4, 9], location).unwrap();
         let lines = target.first_line..=target.last_line;
-        assert_eq!((lines, target.offset, target.mark_column), expected);
+        assert_eq!(
+            (lines, target.offset, target.last_offset, target.mark_column),
+            expected
+        );
         assert_eq!(source_target("", &[], location), None);
     }
 }
@@ -1254,12 +1867,13 @@ fn range_buffers(width: u16, bg: Option<(u8, u8, u8)>) -> [ratatui::buffer::Buff
         source: "before\nlet answer = 42;\n\nlast\nafter".into(),
         language: Some("rs".into()),
     })];
-    let target = DocumentTarget {
+    let target = DocumentTarget::Source(SourceTarget {
         first_line: 2,
         last_line: 4,
         offset: 7,
+        last_offset: 29,
         mark_column: false,
-    };
+    });
     let area = Rect::new(/*x*/ 0, /*y*/ 0, width, /*height*/ 8);
     let starts = [0, 7, 24, 25, 30];
     let colors = bg.map(|bg| DefaultColors { fg: None, bg });

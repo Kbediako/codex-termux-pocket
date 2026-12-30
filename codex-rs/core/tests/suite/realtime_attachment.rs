@@ -1,6 +1,7 @@
 //! Exercises attachment races through Core submissions and real sideband sockets.
 
 use anyhow::Result;
+use assert_matches::assert_matches;
 use codex_api::RealtimeEvent;
 use codex_features::Feature;
 use codex_protocol::protocol::ConversationStartParams;
@@ -135,6 +136,7 @@ impl codex_extension_api::ToolLifecycleContributor for CaptureMcpOrigin {
         _thread: &codex_extension_api::ExtensionData,
         turn: &codex_extension_api::ExtensionData,
         tool: &codex_extension_api::McpToolContext,
+        _history: &dyn codex_extension_api::ConversationHistorySnapshot,
     ) -> Option<(&'static str, Value)> {
         if let Some((id, origin)) = tool.native_realtime_origin() {
             self.calls
@@ -404,13 +406,11 @@ async fn existing_call_exposes_native_realtime_origin_at_mcp_dispatch(
             expected
         }
         FollowUp::Typed => {
-            assert_eq!(
+            assert_matches!(
                 test.codex
                     .steer_turn(typed_input(steer_prompt), turn_id.clone())
                     .await?,
-                SteerSubmission::Steered {
-                    turn_id: turn_id.clone(),
-                },
+                SteerSubmission::Steered { turn_id: actual, user_item_uuid: Some(_) } if actual == turn_id
             );
             NativeRealtimeOrigin::Ambiguous
         }
@@ -1884,7 +1884,8 @@ async fn completed_turns_reach_history_before_the_next_handoff(
     wait_for_event(&test.codex, |event| matches!(event, EventMsg::RealtimeConversationRealtime(event) if matches!(event.payload, RealtimeEvent::OutputTranscriptDelta(_)))).await;
     end(&test, "transcript").await?;
     test.submit_text_turn("continue").await?;
-    let after_close = transcript(model.last_request().expect("text turn"));
+    let next_turn = model.last_request().expect("text turn");
+    let after_close = transcript(next_turn);
     assert_eq!(after_close.len(), completed.len() + 1);
     assert_eq!(&after_close[..completed.len()], completed.as_slice());
     assert!(after_close[completed.len()].contains(&format!(

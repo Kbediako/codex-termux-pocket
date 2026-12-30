@@ -99,7 +99,7 @@ codex-utils-stream-parser = { workspace = true }
 codex-windows-sandbox = { package = "codex-windows-sandbox", path = "../windows-sandbox-rs" }
 dirs = { workspace = true }
 dunce = { workspace = true }
-eventsource-stream = { workspace = true }
+eventsource-stream2 = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
 http-body-util = "0.1.3"
@@ -154,7 +154,6 @@ openssl-sys = { workspace = true, features = ["vendored"] }
 
 [dev-dependencies]
 codex-thread-context-ids-test-support = { workspace = true }
-codex-backend-client = { workspace = true }
 codex-message-board = { workspace = true }
 codex-agent-message-board-host = { workspace = true }
 assert_cmd = { workspace = true }

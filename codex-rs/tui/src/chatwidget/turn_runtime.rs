@@ -2,7 +2,7 @@
 //!
 //! This module owns task start/completion state, runtime metrics, plan updates,
 //! and completion metadata rendering.
-//! Terminal errors retain live question drafts across queued input delivery.
+//! Terminal errors retire unfinished questions independently of queued input delivery.
 
 use super::*;
 
@@ -178,7 +178,7 @@ impl ChatWidget {
         // If a stream is currently active, finalize it.
         self.flush_answer_and_plan_streams();
         self.flush_interrupt_activity();
-        self.finish_dynamic_activity();
+        self.finish_pending_tools();
         self.flush_unified_exec_wait_streak();
         self.flush_completed_tool_activity();
         if !from_replay {
@@ -371,7 +371,7 @@ impl ChatWidget {
     pub(super) fn finalize_turn(&mut self) {
         self.flush_answer_and_plan_streams();
         self.flush_interrupt_activity();
-        self.finish_dynamic_activity();
+        self.finish_pending_tools();
         if self.status_state.reasoning_resume_turn_id.is_some() {
             self.on_agent_reasoning_final();
         }
@@ -615,11 +615,6 @@ impl ChatWidget {
         {
             return;
         }
-        let question_drafts = if self.thread_usage.replaying_turn_completion {
-            None
-        } else {
-            self.take_question_drafts()
-        };
         if codex_error_info == Some(AppServerCodexErrorInfo::MisalignmentPolicyViolation) {
             self.on_misalignment_policy_violation();
         } else if codex_error_info
@@ -645,13 +640,6 @@ impl ChatWidget {
             }
         } else {
             self.on_error(message);
-        }
-        if let Some(drafts) = question_drafts
-            && !self.has_misalignment_policy_violation()
-        {
-            self.restore_question_drafts(&drafts);
-            self.refresh_pending_input_preview();
-            self.request_redraw();
         }
     }
 

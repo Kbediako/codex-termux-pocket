@@ -4,6 +4,9 @@ use crate::CloudClient;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ThreadReadParams;
+use codex_app_server_protocol::TurnItemsView;
+use codex_utils_path_uri::PathUri;
+use codex_utils_path_uri::RegisteredPath;
 use pretty_assertions::assert_eq;
 
 pub(in crate::cloud_backend) async fn saved_preview_catalog(
@@ -54,9 +57,9 @@ pub(in crate::cloud_backend) async fn saved_preview_catalog(
 async fn preview_reads_recent_items_while_the_conversation_worker_is_busy() -> color_eyre::Result<()>
 {
     let server = wiremock::MockServer::start().await;
-    // Two newest-first agent messages in the native history protobuf envelope.
+    // The newer reply has a saved computer and roots but no working directory.
     let entries: [&[u8]; 2] = [
-        b"\x0a\x01u\x12\x08\x1a\x06\x12\x01b\x32\x01B\x18\x65\x20\x67",
+        b"\x0a\x01u\x12\x15\x1a\x13\x12\x01b\x32\x01B\x4a\x0b\x0a\x02vm\x12\x05\x0a\x03/ws\x18\x65\x20\x67",
         b"\x0a\x01u\x12\x08\x1a\x06\x12\x01a\x32\x01A\x18\x61\x20\x63",
     ];
     let mut rows = Vec::new();
@@ -119,13 +122,57 @@ async fn preview_reads_recent_items_while_the_conversation_worker_is_busy() -> c
         items,
         serde_json::from_value::<Vec<codex_app_server_protocol::ThreadItem>>(serde_json::json!([
             {"type":"agentMessage", "id":"a", "text":"A", "startedAtMs":97, "completedAtMs":99},
-            {"type":"agentMessage", "id":"b", "text":"B", "startedAtMs":101, "completedAtMs":103}
+            {
+                "type":"agentMessage", "id":"b", "text":"B", "startedAtMs":101, "completedAtMs":103,
+                "fileEnvironment": {"environmentId":"vm", "workspaceRoots":["/ws"]}
+            }
         ]))?
     );
+    // File links in that history use the same login and do not queue behind the live chat.
+    wiremock::Mock::given(wiremock::matchers::path("/v1/environments/vm/file"))
+        .and(wiremock::matchers::query_param("root", "file:///ws"))
+        .and(wiremock::matchers::query_param(
+            "path",
+            "file:///ws/a%20b.md",
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(b"# Guide"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let root = RegisteredPath::new("vm".into(), PathUri::parse("file:///ws")?);
+    let path = PathUri::parse("file:///ws/a%20b.md")?;
+    let read = || handle.read_file_preview(&root, &path, /*max_bytes*/ 128);
+    assert_eq!(
+        tokio::time::timeout(crate::SHUTDOWN_TIMEOUT, read()).await??,
+        b"# Guide"
+    );
+    let outside = PathUri::parse("file:///ws2/other")?;
+    let rejected = handle.read_file_preview(&root, &outside, /*max_bytes*/ 128);
+    assert!(rejected.await.is_err());
     assert!(commands.try_recv().is_err());
-    // A cache hit must recheck credential storage, not only the in-process policy.
-    tokio::fs::remove_file(home.path().join("auth.json")).await?;
+    let denied = PathUri::parse("file:///ws/denied")?;
+    let denied_read = || handle.read_file_preview(&root, &denied, /*max_bytes*/ 128);
+    let error = denied_read().await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<codex_cloud_client::Error>(),
+        Some(codex_cloud_client::Error::FilePreviewUnavailable)
+    ));
+    // The request was authorized when it started, but the saved login changed before the error.
+    let auth_path = home.path().join("auth.json");
+    wiremock::Mock::given(wiremock::matchers::path("/v1/environments/vm/file"))
+        .and(wiremock::matchers::query_param("path", "file:///ws/denied"))
+        .respond_with(move |_: &wiremock::Request| {
+            std::fs::remove_file(&auth_path).unwrap();
+            wiremock::ResponseTemplate::new(403)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = denied_read().await.unwrap_err();
+    assert!(error.is::<crate::CloudRecoverySignInChanged>());
     assert!(!handle.preview_login_is_current().await);
+    let error = read().await.unwrap_err();
+    assert!(error.is::<crate::CloudRecoverySignInChanged>());
     assert!(
         handle
             .read_native_thread_preview("t")
@@ -207,6 +254,135 @@ fn item_page(entries: &[&[u8]], cursor: Option<&str>) -> wiremock::ResponseTempl
     wiremock::ResponseTemplate::new(200)
         .insert_header("grpc-status", "0")
         .set_body_raw(body, "application/grpc")
+}
+
+#[tokio::test]
+async fn a_stalled_reference_does_not_block_interrupting_another_chat() -> color_eyre::Result<()> {
+    use codex_app_server_protocol::TurnInterruptParams;
+    use std::time::Duration;
+    use wiremock::Mock;
+    use wiremock::matchers::body_bytes;
+    use wiremock::matchers::path;
+
+    let server = wiremock::MockServer::start().await;
+    let (arrived, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    for (rpc, body, response, calls) in [
+        (
+            "ListTurns",
+            b"\x00\x00\x00\x00\x0a\x0a\x01t\x12\x01q\x18\x02\x20\x02",
+            item_page(&[b"\x22\x01u\x40\x01"], Some("n")),
+            3,
+        ),
+        (
+            "ListItems",
+            b"\x00\x00\x00\x00\x0a\x0a\x01t\x12\x01u\x20\x14\x28\x02",
+            item_page(
+                &[
+                    b"\x0a\x01u\x12\x08\x1a\x06\x12\x01b\x32\x01B",
+                    b"\x0a\x01u\x12\x08\x1a\x06\x12\x01a\x32\x01A",
+                ],
+                /*cursor*/ None,
+            ),
+            2,
+        ),
+    ] {
+        let arrived = arrived.clone();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        Mock::given(path(format!(
+            "/oaiproto.codex_app_server_backend.ThreadService/{rpc}"
+        )))
+        .and(body_bytes(body.as_slice()))
+        .respond_with(move |_: &wiremock::Request| {
+            if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                let _ = arrived.send(rpc);
+                response.clone().set_delay(Duration::from_secs(60))
+            } else {
+                response.clone()
+            }
+        })
+        .expect(calls)
+        .mount(&server)
+        .await;
+    }
+    // Wiremock can send a gRPC rejection in headers. A successful mutation
+    // would require trailers. Observe the RPC itself before dropping the read.
+    Mock::given(path(
+        "/oaiproto.codex_app_server_backend.ThreadService/InterruptTurn",
+    ))
+    .respond_with(move |_: &wiremock::Request| {
+        let _ = arrived.send("InterruptTurn");
+        wiremock::ResponseTemplate::new(200)
+            .insert_header("content-type", "application/grpc")
+            .insert_header("grpc-status", "7")
+    })
+    .expect(2)
+    .mount(&server)
+    .await;
+    let native = codex_cloud_client::Client::new(
+        &codex_http_client::HttpClientFactory::new(
+            codex_http_client::OutboundProxyPolicy::ReqwestDefault,
+        ),
+        &server.uri(),
+        codex_cloud_client::Credentials::new("e30.e30.sig", "synthetic-account")?,
+    )?;
+    let home = tempfile::tempdir()?;
+    let plugins = saved_preview_catalog(home.path(), &server.uri()).await?;
+    let client = super::super::start_worker(
+        native,
+        plugins,
+        codex_app_server_protocol::GetAccountResponse {
+            user_id: Some("me".into()),
+            account: None,
+            requires_openai_auth: true,
+            workspace_routing: None,
+        },
+        /*title_client*/ None,
+        Vec::new(),
+    );
+    let crate::AppServerRequestHandle::Cloud(handle) = client.request_handle() else {
+        unreachable!()
+    };
+    let read = || {
+        handle.read_native_thread_turns(
+            "t",
+            Some("q".into()),
+            /*turn_limit*/ 2,
+            /*items_per_turn*/ 20,
+        )
+    };
+    for rpc in ["ListTurns", "ListItems"] {
+        let pending = read();
+        tokio::pin!(pending);
+        tokio::select! {
+            arrival = tokio::time::timeout(crate::SHUTDOWN_TIMEOUT, observed.recv()) => assert_eq!(arrival?, Some(rpc)),
+            result = &mut pending => panic!("expected a pending {rpc} read, got {result:?}"),
+        }
+        let interrupt = handle.request(ClientRequest::TurnInterrupt {
+            request_id: RequestId::Integer(1),
+            params: TurnInterruptParams {
+                thread_id: "active".into(),
+                turn_id: "running".into(),
+            },
+        });
+        tokio::select! {
+            result = &mut pending => panic!("{rpc} blocked interrupt, got {result:?}"),
+            result = tokio::time::timeout(crate::SHUTDOWN_TIMEOUT, interrupt) => assert!(result??.is_err()),
+        }
+        assert_eq!(observed.try_recv()?, "InterruptTurn");
+    }
+    let page = read().await?;
+    assert_eq!(page.next_cursor.as_deref(), Some("n"));
+    assert_eq!(page.data[0].items_view, TurnItemsView::Summary);
+    assert_eq!(
+        page.data[0]
+            .items
+            .iter()
+            .map(codex_app_server_protocol::ThreadItem::id)
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    client.shutdown().await?;
+    Ok(())
 }
 
 #[tokio::test]

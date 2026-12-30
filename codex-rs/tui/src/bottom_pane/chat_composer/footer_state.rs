@@ -4,7 +4,8 @@
 //! Slash-command and unified mention suggestions preserve passive footer content while keeping input.
 //! Interactive transcript footers keep focus over nonempty composer hints. Their owner projects
 //! actual pending chord hints; unrelated hints resume when the transcript interaction closes.
-//! While the transcript owns input, the composer is dimmed and yields its cursor to the footer.
+//! Mouse and Ctrl+Space selections keep the draft cursor because paste still targets the draft.
+//! Modes that take keyboard focus dim the composer and take over its cursor.
 //! Hidden suggestions retain their query and selection until their input owner returns.
 //! A pending quit contributes a derived release hint without changing stored footer state.
 //! Warning notices use the passive hint row, including while typing, and yield to input controls.
@@ -57,7 +58,24 @@ pub(super) struct ComposerLayout {
 pub(crate) struct TranscriptFooter {
     pub(crate) text: Text<'static>,
     pub(crate) cursor_column: Option<u16>,
-    pub(crate) is_interactive: bool,
+    pub(crate) focus: TranscriptFocus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TranscriptFocus {
+    Passive,
+    NonModalSelection,
+    Keyboard,
+}
+
+impl TranscriptFooter {
+    pub(super) fn is_interactive(&self) -> bool {
+        self.focus != TranscriptFocus::Passive
+    }
+
+    pub(super) fn has_keyboard_focus(&self) -> bool {
+        self.focus == TranscriptFocus::Keyboard
+    }
 }
 
 /// Whether composer suggestions reserve space, cover transcript rows, or stay hidden.
@@ -80,6 +98,9 @@ pub(crate) struct ComposerRenderOptions<'a> {
         Option<&'a std::cell::RefCell<crate::rendered_selection::RenderedSelection>>,
     /// Reserve a shared hint row independently of whether it currently contains a notice.
     pub(crate) composer_gap: Option<&'a crate::bottom_pane::ComposerGap>,
+    /// The question panel already separates this composer from history.
+    pub(crate) question_preview: bool,
+    pub(crate) hide_questions: bool,
     pub(crate) stream_interrupt_key: Option<ShortcutHint>,
     pub(crate) working_tip: Option<&'a crate::turn_tip::TurnTip>,
     pub(crate) warning_count: usize,
@@ -215,7 +236,7 @@ impl super::ChatComposer {
             .is_some_and(|expires_at| Instant::now() < expires_at)
     }
 
-    pub(super) fn custom_footer_height(&self) -> Option<u16> {
+    pub(in crate::bottom_pane) fn custom_footer_height(&self) -> Option<u16> {
         if self.draft.textarea.vim_query().is_some() || self.footer.flash_visible() {
             return Some(1);
         }
@@ -256,19 +277,19 @@ impl super::ChatComposer {
         options.footer = options.footer.filter(|footer| {
             if (self.popups.active.is_above_composer()
                 && options.command_popup_placement != CommandPopupPlacement::Hidden
-                && footer.is_interactive)
+                && footer.is_interactive())
                 || self
                     .footer
                     .hint_override
                     .as_ref()
-                    .is_some_and(|items| items.is_empty() || !footer.is_interactive)
+                    .is_some_and(|items| items.is_empty() || !footer.is_interactive())
                 || self.history_search.is_some()
                 || self.draft.textarea.vim_query().is_some()
                 || self.quit_shortcut_hint_visible()
             {
                 return false;
             }
-            footer.is_interactive || self.footer_mode().shows_passive_line(self.is_task_running)
+            footer.is_interactive() || self.footer_mode().shows_passive_line(self.is_task_running)
         });
         options
     }
@@ -383,7 +404,7 @@ impl super::ChatComposer {
         {
             *line = flash.line.clone();
         }
-        if !footer.is_interactive
+        if !footer.is_interactive()
             && !self.footer.flash_visible()
             && self.footer_mode() == FooterMode::ComposerEmpty
             && !self.is_in_paste_burst()
@@ -400,15 +421,31 @@ impl super::ChatComposer {
                 line.extend(shortcuts.spans);
             }
         }
+        // Match the spare column in passive_hints::hint_area when ∞ can take two cells.
+        let mut mode_area = hint_area;
+        if self.footer.has_infinity_prefix() {
+            mode_area.width = mode_area.width.saturating_sub(1);
+        }
         if self.footer.status_line_enabled
-            && let Some(mode) = self.mode_indicator_line(/*show_cycle_hint*/ false)
+            && let Some(mut mode) = self.mode_indicator_line(/*show_cycle_hint*/ false)
             && let Some(row) = text
                 .lines
-                .get(usize::from(hint_area.height.saturating_sub(1)))
+                .get_mut(usize::from(hint_area.height.saturating_sub(1)))
             && crate::line_truncation::line_width(row) + 1 + mode.width()
-                <= usize::from(hint_area.width)
-            && let Some(bottom_row) = hint_area.rows().next_back()
+                <= usize::from(mode_area.width)
+            && let Some(bottom_row) = mode_area.rows().next_back()
         {
+            // A wide separator can push the indicator past the last column.
+            if !footer.is_interactive()
+                && !self.footer.flash_visible()
+                && self.footer.has_persistent_indicator()
+            {
+                for span in row.spans.iter_mut().chain(&mut mode.spans) {
+                    if span.content.ends_with(" · ") {
+                        span.content = span.content.replace(" · ", " | ").into();
+                    }
+                }
+            }
             mode.right_aligned().render(bottom_row, buf);
         }
         Paragraph::new(text).render(hint_area, buf);
@@ -471,6 +508,25 @@ pub(super) struct FooterFlash {
 }
 
 impl FooterState {
+    pub(super) fn has_infinity_prefix(&self) -> bool {
+        self.collaboration_mode_indicator.is_none()
+            && matches!(
+                self.goal_status_indicator,
+                Some(
+                    GoalStatusIndicator::Persistent { elapsed_secs: None }
+                        | GoalStatusIndicator::Sleeping
+                )
+            )
+    }
+
+    pub(super) fn has_persistent_indicator(&self) -> bool {
+        self.collaboration_mode_indicator.is_none()
+            && matches!(
+                self.goal_status_indicator,
+                Some(GoalStatusIndicator::Persistent { .. } | GoalStatusIndicator::Sleeping)
+            )
+    }
+
     pub(super) fn flash_visible(&self) -> bool {
         self.flash
             .as_ref()

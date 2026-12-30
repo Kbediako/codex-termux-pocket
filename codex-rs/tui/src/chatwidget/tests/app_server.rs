@@ -211,6 +211,12 @@ async fn session_and_settings_sync_server_provider_id() {
         .insert(first.model_provider_id.clone(), provider);
     chat.handle_thread_session(first.clone());
     assert!(chat.daybreak_account_eligible());
+    let models = [first.model.as_str(), "gpt-5.4"].map(|model| ModelPreset {
+        model: model.to_owned(),
+        available_access_programs: Some(crate::test_support::DAYBREAK_PROGRAMS.clone()),
+        ..crate::test_support::TEST_MODEL_PRESETS[0].clone()
+    });
+    set_test_model_catalog(&mut chat, models.into());
     let displayed = status(&mut chat);
     assert!(displayed.contains("Model provider:") && displayed.contains("server-ollama"));
     assert!(!displayed.contains("local-provider.example"));
@@ -494,6 +500,7 @@ async fn safety_buffering_retry_does_not_enable_daybreak() {
     faster.model = "red-only".into();
     faster.available_access_programs = Some(codex_protocol::openai_models::ModelAccessPrograms {
         daybreak_availability: Default::default(),
+        has_unknown_cyber_programs: false,
         cyber: vec![codex_protocol::turn_input::CyberAccessProgram::DaybreakRed],
     });
     set_test_model_catalog(&mut chat, vec![faster]);
@@ -1218,6 +1225,7 @@ async fn live_app_server_turn_completed_clears_working_status_after_answer_item(
     assert_eq!(status.header(), "Working");
 
     let item = AppServerThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: "msg-1".to_string(),
         text: "Yes. What do you need?".to_string(),
@@ -1225,6 +1233,7 @@ async fn live_app_server_turn_completed_clears_working_status_after_answer_item(
         memory_citation: None,
         delivery: None,
         questions: None,
+        intelligent_ui: None,
     };
     chat.handle_server_notification(
         ServerNotification::ItemCompleted(ItemCompletedNotification::new(
@@ -1303,6 +1312,7 @@ async fn live_app_server_turn_started_sets_feedback_turn_id() {
     chat.open_feedback_note(
         crate::app_event::FeedbackCategory::Bug,
         crate::app_event::FeedbackConsent::NoteOnly,
+        /*share*/ None,
         crate::bottom_pane::FeedbackAudience::External,
         /*can_save*/ true,
     );
@@ -1315,7 +1325,7 @@ async fn live_app_server_turn_started_sets_feedback_turn_id() {
             reason: None,
             turn_id: Some(turn_id),
             consent: crate::app_event::FeedbackConsent::NoteOnly,
-            destination: crate::app_event::FeedbackDestination::OpenAi,
+            destination: crate::app_event::FeedbackDestination::OpenAi(None),
         }) if turn_id == "turn-1"
     );
 }
@@ -1553,6 +1563,7 @@ async fn live_app_server_file_change_item_started_preserves_changes() {
         id: "patch-1".to_string(),
         changes: vec![FileUpdateChange {
             path: "foo.txt".to_string(),
+            path_uri: None,
             kind: PatchChangeKind::Add,
             diff: "hello\n".to_string(),
         }],
@@ -2036,6 +2047,7 @@ async fn live_app_server_turn_completion_repairs_dropped_message_deltas() {
     );
     completed_turn.items_view = codex_app_server_protocol::TurnItemsView::Summary;
     completed_turn.items = vec![ThreadItem::untimed(AppServerThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: "msg-1".to_string(),
         text: concat!(
@@ -2050,6 +2062,7 @@ async fn live_app_server_turn_completion_repairs_dropped_message_deltas() {
             title: "Which way?".into(),
             options: None,
         }]),
+        intelligent_ui: None,
     })];
     chat.handle_server_notification(
         ServerNotification::TurnCompleted(TurnCompletedNotification {
@@ -2247,6 +2260,7 @@ async fn live_app_server_stream_recovery_restores_previous_status_header() {
                 turn_id: "turn-1".to_string(),
                 item_id: "item-1".to_string(),
                 delta: "hello".to_string(),
+                delta_encoded: None,
             },
         ),
         /*replay_kind*/ None,
@@ -2255,7 +2269,8 @@ async fn live_app_server_stream_recovery_restores_previous_status_header() {
     assert_eq!(chat.status_state.current_status.header, "Working");
     assert_eq!(chat.status_state.current_status.details, None);
     assert!(chat.status_state.retry_status_header.is_none());
-    assert!(chat.bottom_pane.status_widget().is_none());
+    let status = chat.bottom_pane.status_widget().unwrap();
+    assert_eq!(status.header(), "Working");
     assert!(chat.active_cell_is_stream_tail());
 }
 

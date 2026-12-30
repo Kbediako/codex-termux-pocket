@@ -8,7 +8,6 @@ use crate::tools::sandboxing::Approvable;
 use crate::tools::sandboxing::ApprovalAction;
 use crate::tools::sandboxing::ExecApprovalRequirement;
 use crate::tools::sandboxing::SandboxAttempt;
-use crate::tools::sandboxing::Sandboxable;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
 use crate::tools::sandboxing::ToolRuntime;
@@ -32,7 +31,6 @@ use codex_sandboxing::SandboxablePreference;
 use codex_sandboxing::is_likely_executor_managed_sandbox_denied;
 use codex_sandboxing::policy_transforms::effective_permission_profile;
 use codex_utils_path_uri::PathUri;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -47,7 +45,7 @@ pub struct ApplyPatchRequest {
     pub turn_environment: TurnEnvironment,
     pub action: ApplyPatchAction,
     pub file_paths: Vec<PathUri>,
-    pub changes: Arc<std::collections::HashMap<PathBuf, FileChange>>,
+    pub changes: Arc<std::collections::HashMap<String, FileChange>>,
     pub exec_approval_requirement: ExecApprovalRequirement,
     pub additional_permissions: Option<AdditionalPermissionProfile>,
     pub permissions_preapproved: bool,
@@ -117,15 +115,6 @@ impl ApplyPatchRuntime {
     }
 }
 
-impl Sandboxable for ApplyPatchRuntime {
-    fn sandbox_preference(&self) -> SandboxablePreference {
-        SandboxablePreference::Auto
-    }
-    fn escalate_on_failure(&self) -> bool {
-        true
-    }
-}
-
 impl Approvable<ApplyPatchRequest> for ApplyPatchRuntime {
     fn approval_action(
         &self,
@@ -180,7 +169,7 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
         let local_backend = if attempt.sandbox_requested && !remote {
             attempt.manager.select_initial(
                 attempt.permissions,
-                self.sandbox_preference(),
+                SandboxablePreference::Auto,
                 attempt.windows_sandbox_type,
                 attempt.enforce_managed_network,
             )
@@ -198,13 +187,7 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
             &req.action.patch,
             ApplyPatchOptions {
                 // Only reject links when an otherwise-required sandbox was bypassed.
-                // Executor-managed sandboxes can have SandboxType::None.
-                follow_symlinks: attempt.sandbox_requested
-                    || !attempt.manager.should_sandbox(
-                        attempt.permissions,
-                        self.sandbox_preference(),
-                        attempt.enforce_managed_network,
-                    ),
+                follow_symlinks: !attempt.is_escalated(),
             },
             &req.action.cwd,
             &mut stdout,

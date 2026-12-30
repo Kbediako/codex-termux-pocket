@@ -50,6 +50,7 @@ use codex_protocol::openai_models::ReasoningEffort;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
+use itertools::Itertools;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Constraint;
 use ratatui::layout::Layout;
@@ -186,7 +187,8 @@ pub(super) struct AgentsOverviewViewState {
     filter_hits: Vec<(usize, Rect)>,
     workspace_groups: WorkspaceGroups,
     row_hits: Vec<(RowTarget, Rect)>,
-    pub(super) rendered_threads: Vec<crate::backend_id::ThreadKey>,
+    /// Tasks in the filtered list, including those outside the scroll viewport.
+    pub(super) revealed_threads: Vec<crate::backend_id::ThreadKey>,
     // The two layout regions from the last frame. A key can switch views
     // and another can page the destination before the next frame.
     list_area: Rect,
@@ -452,14 +454,6 @@ impl AgentsOverviewView {
         view
     }
 
-    pub(super) fn owns_nested_input(&self) -> bool {
-        let state = self.state();
-        state.editing_metadata()
-            || state.help_top.is_some()
-            || state.removal.is_some()
-            || state.creating_worktree
-    }
-
     /// Follow a newly displayed task once its row arrives. Ordinary refreshes keep the browse position.
     pub(super) fn follow_changed_conversation(&mut self, previous: &Self) {
         let Some((index, current)) = self.rows.iter().enumerate().find(|(_, row)| row.is_current)
@@ -471,9 +465,13 @@ impl AgentsOverviewView {
             .iter()
             .any(|row| row.is_current && row.thread_id == current.thread_id)
             && !self.owns_nested_input()
-            && self.visible_indices().contains(&index)
         {
+            let visible = self.visible_indices();
+            if !visible.contains(&index) {
+                return;
+            }
             self.selected = index;
+            self.update_revealed_threads(&visible);
             let mut state = self.state();
             state.wheel_scrolled = false;
             state.show_more_selected = false;
@@ -505,6 +503,19 @@ impl AgentsOverviewView {
 
     pub(super) fn thread_ids(&self) -> Vec<ThreadId> {
         self.rows.iter().map(|row| row.thread_id).collect()
+    }
+
+    /// Prioritize the highlight within the filtered list, before viewport clipping.
+    pub(super) fn update_revealed_threads(&self, indices: &[usize]) {
+        let selected = indices.contains(&self.selected).then_some(self.selected);
+        self.state().revealed_threads = selected
+            .iter()
+            .chain(indices)
+            .filter_map(|&index| self.rows.get(index))
+            .filter(|row| !row.archived)
+            .filter_map(|row| Some(row.backend_id?.thread(row.thread_id)))
+            .unique()
+            .collect();
     }
 
     pub(super) fn selection_after_removal(
@@ -828,8 +839,19 @@ impl BottomPaneView for AgentsOverviewView {
             .cancel_vim_count();
     }
 
-    fn view_id(&self) -> Option<&'static str> {
-        Some(AGENTS_OVERVIEW_VIEW_ID)
+    fn main_screen(&self) -> Option<super::MainScreen> {
+        Some(super::MainScreen {
+            id: AGENTS_OVERVIEW_VIEW_ID,
+            open: super::App::open_agents_overview,
+        })
+    }
+
+    fn owns_nested_input(&self) -> bool {
+        let state = self.state();
+        state.editing_metadata()
+            || state.help_top.is_some()
+            || state.removal.is_some()
+            || state.creating_worktree
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -1003,7 +1025,8 @@ impl AgentsOverviewView {
             .action_for(key)
             .filter(|_| !hidden || !self.editor_keymap.agents_binding_matches(key));
         let toggle_pin = row_action && self.agents_keymap.toggle_pin.is_pressed(key);
-        if (hidden || self.state().task_actions_blocked(!toggle_pin))
+        let archive = row_action && self.agents_keymap.archive.is_pressed(key);
+        if (hidden || self.state().task_actions_blocked(!toggle_pin && !archive))
             && list_action != Some(ListAction::Cancel)
         {
             if !self.browse_while_blocked(list_action) && hidden && self.dock_id.is_some() {

@@ -8,7 +8,7 @@ use codex_otel::TelemetryAuthMode;
 use codex_protocol::ThreadId;
 use codex_protocol::ToolName;
 use codex_protocol::protocol::SessionSource;
-use eventsource_stream::Event as StreamEvent;
+use eventsource_stream2::Event as StreamEvent;
 use opentelemetry_sdk::metrics::InMemoryMetricExporter;
 use pretty_assertions::assert_eq;
 use std::time::Duration;
@@ -70,7 +70,7 @@ fn runtime_metrics_summary_collects_tool_api_and_streaming_metrics() -> Result<(
         /*agent_identity_telemetry*/ None,
     );
     let sse_response: std::result::Result<
-        Option<std::result::Result<StreamEvent, eventsource_stream::EventStreamError<&str>>>,
+        Option<std::result::Result<StreamEvent, eventsource_stream2::EventStreamError<&str>>>,
         tokio::time::error::Elapsed,
     > = Ok(Some(Ok(StreamEvent {
         event: "response.created".to_string(),

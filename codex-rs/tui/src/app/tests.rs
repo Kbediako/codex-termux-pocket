@@ -1,8 +1,5 @@
 //! App-level orchestration tests for the TUI.
 
-#[path = "tests/terminal_size_telemetry_tests.rs"]
-mod terminal_size_telemetry_tests;
-
 #[path = "tests/conversation_width_tests.rs"]
 mod conversation_width_tests;
 
@@ -40,6 +37,8 @@ mod buffered_replay;
 mod cloud_feedback;
 #[path = "tests/command_auth_daybreak_tests.rs"]
 mod command_auth_daybreak;
+#[path = "tests/config_toggles_tests.rs"]
+mod config_toggles_tests;
 #[path = "tests/connector_policy.rs"]
 mod connector_policy;
 #[path = "tests/disconnect_tests.rs"]
@@ -164,6 +163,7 @@ use codex_utils_absolute_path::test_support::PathExt;
 use crate::chatwidget::ChatWidgetInit;
 use crate::chatwidget::create_initial_user_message;
 use crate::chatwidget::tests::helpers::normalize_snapshot_paths;
+use crate::chatwidget::tests::helpers::normalize_working_snapshot;
 use crate::chatwidget::tests::helpers::render_bottom_popup;
 use crate::chatwidget::tests::helpers::set_active_cell;
 use crate::chatwidget::tests::make_chatwidget_manual_with_sender;
@@ -183,7 +183,6 @@ use assert_matches::assert_matches;
 
 use crate::app_command::AppCommand as Op;
 use crate::app_event::ConsolidationScrollbackReflow;
-use crate::diff_model::FileChange;
 use crate::legacy_core::config::ConfigBuilder;
 use crate::legacy_core::config::ConfigOverrides;
 use crate::legacy_core::config::PermissionProfileSnapshot;
@@ -1120,8 +1119,7 @@ async fn history_lookup_response_is_routed_to_requesting_thread() -> Result<()> 
     codex_message_history::append_entry("local prompt", thread_id, &history_config).await?;
     let (log_id, _) = codex_message_history::history_metadata(&history_config).await;
 
-    app.lookup_message_history_entry(thread_id, /*offset*/ 0, log_id)
-        .await?;
+    app.lookup_message_history_entry(thread_id, /*offset*/ 0, log_id);
 
     let app_event = tokio::time::timeout(Duration::from_secs(1), app_event_rx.recv())
         .await
@@ -1146,8 +1144,7 @@ async fn history_lookup_response_is_routed_to_requesting_thread() -> Result<()> 
     );
 
     let cursor = codex_message_history::HistoryBatchCursor::new(/*end_offset*/ 1);
-    app.lookup_message_history_batch(thread_id, cursor, log_id)
-        .await?;
+    app.lookup_message_history_batch(thread_id, cursor, log_id);
     let app_event = tokio::time::timeout(Duration::from_secs(1), app_event_rx.recv())
         .await
         .expect("history batch lookup should emit an app event")
@@ -4899,7 +4896,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
                 crate::pets::PetImageSupport::Supported(crate::pets::ImageProtocol::Kitty),
             );
             app.transcript_cells
-                .push(Arc::new(history_cell::new_image_generation_call(
+                .push(Arc::new(crate::test_support::image_generation_cell(
                     "divider".into(),
                     "completed",
                     /*revised_prompt*/ None,
@@ -5036,10 +5033,8 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     keys!(prefix, zoom);
     keys!(prefix, KeyCode::Char('=').into());
     let equalized = side_frame(&mut app, &mut tui, even)?;
-    assert_app_snapshot!(
-        "keyboard_pane_widths",
-        format!("Zoomed\n{zoomed}\nRestored\n{restored}\nEqualized\n{equalized}")
-    );
+    let panes = format!("Zoomed\n{zoomed}\nRestored\n{restored}\nEqualized\n{equalized}");
+    assert_app_snapshot!("keyboard_pane_widths", normalize_working_snapshot(panes));
     assert_eq!(divider_at(&tui, 0), 99);
 
     // Minimize and maximize the side, move left, then maximize and minimize the main pane.
@@ -5158,6 +5153,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
         .on_terminal_resize(/*width*/ 16);
     let streaming = side_frame(&mut app, &mut tui, size)?;
     let item = ThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: "reply".into(),
         text: "Already visible while unfocused.".into(),
@@ -5165,6 +5161,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
         memory_citation: None,
         delivery: None,
         questions: None,
+        intelligent_ui: None,
     };
     // The transport may drop ItemCompleted and the last delta; TurnCompleted still carries the answer.
     app.enqueue_thread_notification(
@@ -7080,10 +7077,20 @@ async fn inactive_thread_exec_approval_splits_shell_wrapped_command() {
     );
 }
 
+fn added_file_change(path: &str, contents: &str) -> FileUpdateChange {
+    FileUpdateChange {
+        path: path.to_string(),
+        path_uri: None,
+        kind: PatchChangeKind::Add,
+        diff: contents.to_string(),
+    }
+}
+
 #[tokio::test]
 async fn inactive_thread_file_change_approval_recovers_buffered_changes() {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     let thread_id = ThreadId::new();
+    let changes = vec![added_file_change("README.md", "hello\n")];
     app.enqueue_thread_notification(
         thread_id,
         ServerNotification::ItemStarted(ItemStartedNotification::new(
@@ -7091,11 +7098,7 @@ async fn inactive_thread_file_change_approval_recovers_buffered_changes() {
             "turn-approval".to_string(),
             ThreadItemPayload::FileChange {
                 id: "patch-approval".to_string(),
-                changes: vec![FileUpdateChange {
-                    path: "README.md".to_string(),
-                    kind: PatchChangeKind::Add,
-                    diff: "hello\n".to_string(),
-                }],
+                changes: changes.clone(),
                 status: codex_app_server_protocol::PatchApplyStatus::InProgress,
             },
             /*started_at_ms*/ 0,
@@ -7125,15 +7128,8 @@ async fn inactive_thread_file_change_approval_recovers_buffered_changes() {
     let ThreadInteractiveRequest::Approval(ApprovalRequest::ApplyPatch(approval)) = &request else {
         panic!("expected apply-patch approval request");
     };
-    assert_eq!(
-        &approval.changes,
-        &HashMap::from([(
-            PathBuf::from("README.md"),
-            FileChange::Add {
-                content: "hello\n".to_string(),
-            },
-        )])
-    );
+    assert_eq!(approval.changes, changes);
+    assert_eq!(approval.cwd, None);
     assert_eq!(
         &approval.reason,
         &Some("command failed; retry without sandbox?".to_string())
@@ -7158,6 +7154,9 @@ async fn active_thread_file_change_approval_recovers_buffered_changes() {
     let thread_id = ThreadId::new();
     app.bind_thread_view(Some(thread_id));
     app.bind_task_root(ThreadId::new());
+    let mut session = test_thread_session(thread_id, test_path_buf("/tmp/project"));
+    session.cwd = codex_utils_path_uri::PathUri::parse("file:///C:/work/project").unwrap();
+    app.chat_widget.handle_thread_session_quiet(session);
     app.threads
         .overview
         .dispatched_requests
@@ -7170,11 +7169,7 @@ async fn active_thread_file_change_approval_recovers_buffered_changes() {
             "turn-active-approval".to_string(),
             ThreadItemPayload::FileChange {
                 id: "patch-active-approval".to_string(),
-                changes: vec![FileUpdateChange {
-                    path: "visible-target.md".to_string(),
-                    kind: PatchChangeKind::Add,
-                    diff: "hello\n".to_string(),
-                }],
+                changes: vec![added_file_change("visible-target.md", "hello\n")],
                 status: codex_app_server_protocol::PatchApplyStatus::InProgress,
             },
             /*started_at_ms*/ 0,
@@ -7221,6 +7216,7 @@ async fn active_thread_file_change_approval_recovers_buffered_changes() {
                 thread_id.to_string(),
                 "turn-active-approval".to_string(),
                 ThreadItemPayload::AgentMessage {
+                    file_environment: None,
                     moderation: None,
                     id: "agent-1".to_string(),
                     text: "streaming".to_string(),
@@ -7228,6 +7224,7 @@ async fn active_thread_file_change_approval_recovers_buffered_changes() {
                     memory_citation: None,
                     delivery: None,
                     questions: None,
+                    intelligent_ui: None,
                 },
                 /*started_at_ms*/ None,
                 /*completed_at_ms*/ 0,
@@ -7237,9 +7234,9 @@ async fn active_thread_file_change_approval_recovers_buffered_changes() {
     );
 
     let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 100);
-    let destination = app.chat_widget.config_ref().cwd.join("visible-target.md");
     assert!(rendered.contains("Description: Apply proposed file edits"));
-    assert!(rendered.contains(&format!("Destination: {}", destination.display())));
+    assert!(rendered.contains(r"Chat directory: C:\work\project"));
+    assert!(rendered.contains("Destination: visible-target.md"));
     app_server.shutdown().await.expect("shutdown app server");
 }
 
@@ -7257,11 +7254,7 @@ async fn replayed_file_change_approval_recovers_snapshot_changes() {
                 TurnStatus::InProgress,
                 vec![ThreadItemPayload::FileChange {
                     id: "patch-replayed-approval".to_string(),
-                    changes: vec![FileUpdateChange {
-                        path: "visible-target.md".to_string(),
-                        kind: PatchChangeKind::Add,
-                        diff: "hello\n".to_string(),
-                    }],
+                    changes: vec![added_file_change("visible-target.md", "hello\n")],
                     status: codex_app_server_protocol::PatchApplyStatus::InProgress,
                 }],
             )],
@@ -7284,10 +7277,8 @@ async fn replayed_file_change_approval_recovers_snapshot_changes() {
         /*resume_restored_queue*/ false,
     );
 
-    let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 100).replace(
-        &cwd.join("visible-target.md").display().to_string(),
-        "/tmp/project/visible-target.md",
-    );
+    let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 100)
+        .replace(&cwd.display().to_string(), "/tmp/project");
     assert_app_snapshot!("replayed_file_change_approval", rendered);
 }
 
@@ -7496,6 +7487,7 @@ async fn inactive_thread_started_notification_initializes_replay_session() -> Re
     model.model = "gpt-agent".into();
     model.available_access_programs = Some(codex_protocol::openai_models::ModelAccessPrograms {
         daybreak_availability: Default::default(),
+        has_unknown_cyber_programs: false,
         cyber: vec![codex_protocol::turn_input::CyberAccessProgram::DaybreakBlue],
     });
     crate::chatwidget::tests::helpers::set_test_model_catalog(&mut app.chat_widget, vec![model]);
@@ -9146,111 +9138,7 @@ async fn ctrl_l_preserves_the_transcript_and_draft_after_clearing_the_screen() -
 }
 
 async fn make_test_app() -> Box<App> {
-    let (mut chat_widget, app_event_tx, _rx, _op_rx) =
-        boxed_future!(make_chatwidget_manual_with_sender()).await;
-    let test_codex_home = chat_widget.test_codex_home.take();
-    let config = chat_widget.config_ref().clone();
-    let file_search = FileSearchManager::new(config.cwd.to_path_buf(), app_event_tx.clone());
-    let model = get_model_offline_for_tests(config.model.as_deref());
-    let session_telemetry = test_session_telemetry(&config, model.as_str());
-
-    Box::new(App {
-        statusline_picker: None,
-        statusline_metrics: Default::default(),
-        provider_writes: HashMap::new(),
-        realtime_call_client: Arc::default(),
-        feature_write_lock: Arc::default(),
-        voice_settings_pending: false,
-        config_notification_test_generation: 0,
-        config_notification_test_pending: None,
-        model_catalog: chat_widget.model_catalog(),
-        session_telemetry,
-        terminal_size_tags: Vec::new(),
-        backend_event_generations: HashMap::new(),
-        app_event_tx,
-        model_offers: Default::default(),
-        thread_views: ThreadViews::new(Default::default(), chat_widget),
-        workspace_command_runner: None,
-        backend_preference_context: backend_selection::BackendPreferenceContext::new(
-            &config,
-            Some(config.cwd.to_path_buf()),
-        ),
-        launch_cwd: config.cwd.to_path_buf(),
-        runtime_working_directory_override: None,
-        local_settings: crate::test_support::client_settings(&config),
-        config,
-        state_db: None,
-        cli_kv_overrides: Vec::new(),
-        harness_overrides: ConfigOverrides::default(),
-        loader_overrides: LoaderOverrides::without_managed_config_for_tests(),
-        cloud_config_bundle: CloudConfigBundleLoader::default(),
-        runtime_approval_policy_override: None,
-        runtime_approvals_reviewer_override: None,
-        runtime_permission_profile_override: None,
-        file_search,
-        conversation_frame: Default::default(),
-        overlay: None,
-        retained_analytics: None,
-        pending_thread_switch_resets: 0,
-        pending_input_drain: None,
-        enhanced_keys_supported: false,
-        keymap: crate::keymap::RuntimeKeymap::defaults(),
-        key_chord_matcher: crate::keymap::KeyChordMatcher::default(),
-        routed_key_activation: None,
-        status_line_invalid_items_warned: Arc::new(AtomicBool::new(false)),
-        terminal_title_invalid_items_warned: Arc::new(AtomicBool::new(false)),
-        feedback: codex_feedback::CodexFeedback::new(),
-        feedback_audience: FeedbackAudience::External,
-        environment_manager: Arc::new(EnvironmentManager::default_for_tests()),
-        app_server_target: crate::AppServerTarget::Embedded,
-        reconnect: Default::default(),
-        pending_right_click_paste: None,
-        right_click_paste_environment: super::right_click_paste::PasteEnvironment {
-            platform_default: true,
-            ssh: false,
-            wsl: false,
-            owner: crate::terminal_capabilities::PasteOwner::Application,
-        },
-        daemon_cli_executable: None,
-        pending_update_action: None,
-        daemon_restart: None,
-        remote_control_pending: false,
-        pending_shutdown_exit_thread_id: None,
-        windows_sandbox: WindowsSandboxState::default(),
-        threads: Default::default(),
-        background_voice: None,
-        cloud_title_shutdown: Default::default(),
-        backend_registry: Default::default(),
-        agents_overview: Default::default(),
-        saved_openings: Default::default(),
-        model_preview_load: None,
-        zoomed_thread: None,
-        exact_sidebar_width: None,
-        divider_drag: None,
-        pane_resize: None,
-        passive_link_drag: None,
-        sidebar_press: None,
-        dynamic_tool_status_updates: tokio::sync::broadcast::channel(/*capacity*/ 64).0,
-        pending_startup_thread_start: false,
-        pending_server_version_notice: None,
-        pending_open_resume_picker: false,
-        pending_managed_worktree_creation: false,
-        pending_working_directory_change: None,
-        pending_start_managed_worktree: None,
-        pending_managed_worktree_created: None,
-        pending_managed_worktree_transition: None,
-        pending_managed_worktree_attach: None,
-        startup_protected_input_boundary: false,
-        startup_pending_protected_request: false,
-        account_email_request_id: None,
-        rate_limit_hard_stop_generation: 0,
-        rate_limit_refresh_state: Default::default(),
-        pending_mcp_login_start: None,
-        active_mcp_login_ids: HashMap::new(),
-        pending_plugin_enabled_writes: HashMap::new(),
-        pending_hook_enabled_writes: HashMap::new(),
-        _test_codex_home: test_codex_home,
-    })
+    make_test_app_with_channels().await.0
 }
 
 pub(super) async fn make_test_app_with_channels() -> (
@@ -9278,7 +9166,7 @@ pub(super) async fn make_test_app_with_channels() -> (
             config_notification_test_pending: None,
             model_catalog: chat_widget.model_catalog(),
             session_telemetry,
-            terminal_size_tags: Vec::new(),
+            terminal_size_tags: Default::default(),
             backend_event_generations: HashMap::new(),
             app_event_tx,
             model_offers: Default::default(),
@@ -9292,7 +9180,6 @@ pub(super) async fn make_test_app_with_channels() -> (
             runtime_working_directory_override: None,
             local_settings: crate::test_support::client_settings(&config),
             config,
-            state_db: None,
             cli_kv_overrides: Vec::new(),
             harness_overrides: ConfigOverrides::default(),
             loader_overrides: LoaderOverrides::without_managed_config_for_tests(),
@@ -9313,6 +9200,7 @@ pub(super) async fn make_test_app_with_channels() -> (
             status_line_invalid_items_warned: Arc::new(AtomicBool::new(false)),
             terminal_title_invalid_items_warned: Arc::new(AtomicBool::new(false)),
             feedback: codex_feedback::CodexFeedback::new(),
+            tui_log_dir: Default::default(),
             feedback_audience: FeedbackAudience::External,
             environment_manager: Arc::new(EnvironmentManager::default_for_tests()),
             app_server_target: crate::AppServerTarget::Embedded,
@@ -9334,6 +9222,7 @@ pub(super) async fn make_test_app_with_channels() -> (
             background_voice: None,
             cloud_title_shutdown: Default::default(),
             backend_registry: Default::default(),
+            navigation: Default::default(),
             agents_overview: Default::default(),
             saved_openings: Default::default(),
             model_preview_load: None,
@@ -9360,8 +9249,7 @@ pub(super) async fn make_test_app_with_channels() -> (
             rate_limit_refresh_state: Default::default(),
             pending_mcp_login_start: None,
             active_mcp_login_ids: HashMap::new(),
-            pending_plugin_enabled_writes: HashMap::new(),
-            pending_hook_enabled_writes: HashMap::new(),
+            pending_toggles: Default::default(),
             _test_codex_home: test_codex_home,
         }),
         rx,
@@ -9395,17 +9283,13 @@ async fn thread_goal_pause_and_resume_without_a_goal_explain_how_to_create_one()
             description: "Continue working".into(),
         });
     server.bootstrap(&app.config).await?;
-    server.set_available_models(vec![model.clone()]);
-    let mut changed = app.config.clone();
-    changed.model_catalog = Some(Default::default());
-    assert!(!server.persistent_available_for_new_chat(
-        &changed,
-        &changed.model_provider_id,
-        changed.model.as_deref(),
-        /*catalog*/ None,
-    ));
+    server.catalogs.insert(
+        Some(app.config.model_provider_id.clone()),
+        vec![model.clone()],
+        /*definition*/ None,
+    );
     let migrated = server.start_thread(&app.config).await?.session.thread_id;
-    server.set_available_models(Vec::new());
+    server.catalogs.clear();
     app.bind_thread_view(Some(migrated));
     app.chat_widget
         .set_model(crate::model_catalog::LUNA_RESERVE_MODEL);
@@ -9639,8 +9523,8 @@ async fn set_thread_goal_draft_materializes_long_objective_and_confirms_before_p
                 path: image_path,
             }],
             remote_image_urls: vec![
-                "https://example.com/first.png".to_string(),
-                "https://example.com/second.png".to_string(),
+                "https://example.com/first.png".into(),
+                "https://example.com/second.png".into(),
             ],
         },
         crate::app_event::ThreadGoalSetMode::ReplaceExisting,
@@ -10386,7 +10270,7 @@ pub(super) fn test_turn(turn_id: &str, status: TurnStatus, items: Vec<ThreadItem
     }
 }
 
-fn turn_started_notification(thread_id: ThreadId, turn_id: &str) -> ServerNotification {
+pub(super) fn turn_started_notification(thread_id: ThreadId, turn_id: &str) -> ServerNotification {
     ServerNotification::TurnStarted(TurnStartedNotification {
         thread_id: thread_id.to_string(),
         turn: Turn {
@@ -10458,6 +10342,7 @@ fn agent_message_delta_notification(
         turn_id: turn_id.to_string(),
         item_id: item_id.to_string(),
         delta: delta.to_string(),
+        delta_encoded: None,
     })
 }
 
@@ -10524,6 +10409,9 @@ async fn feedback_submission_stages_logs_cleans_up_and_emits_error_history_cell(
     for (include_logs, staging_fails) in [(true, false), (false, false), (true, true)] {
         let home = tempdir()?;
         let tmp = home.path().join("tmp");
+        let dir = home.path().join("tui");
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join(format!("{}.1.log", Uuid::new_v4())), "prior run")?;
         if staging_fails {
             std::fs::write(&tmp, "not a directory")?;
         }
@@ -10534,7 +10422,7 @@ async fn feedback_submission_stages_logs_cleans_up_and_emits_error_history_cell(
             /*reason*/ None,
             /*turn_id*/ None,
             if include_logs { SessionLogs } else { NoteOnly },
-            crate::app_event::FeedbackDestination::OpenAi,
+            &crate::app_event::FeedbackDestination::OpenAi(None),
         );
         // Reject before network upload, after the client has staged its diagnostics.
         params.thread_id = Some("invalid-thread-id".into());
@@ -10545,32 +10433,33 @@ async fn feedback_submission_stages_logs_cleans_up_and_emits_error_history_cell(
             )),
             params,
             app.feedback.clone(),
-            crate::app_event::FeedbackDestination::OpenAi,
+            Arc::new(home.path().to_owned().into()),
+            crate::app_event::FeedbackDestination::OpenAi(None),
         )
         .await
         .unwrap_err();
         assert!(format!("{error:#}").contains("invalid thread id"));
+        let writes = session_lifecycle_requests::recorded_params(&requests, "fs/writeFile");
         let recorded = std::mem::take(&mut *requests.lock().unwrap());
         let upload = recorded
             .iter()
             .find(|r| r.method == "feedback/upload")
             .unwrap();
-        let upload: FeedbackUploadParams = serde_json::from_value(upload.params.clone().unwrap())?;
+        let upload: codex_app_server_protocol::FeedbackUploadParams =
+            serde_json::from_value(upload.params.clone().unwrap())?;
+        assert_eq!(upload.model_request_share, None);
+        let upload = upload.feedback;
         if include_logs && !staging_fails {
-            let write = recorded
-                .iter()
-                .find(|r| r.method == "fs/writeFile")
-                .unwrap();
-            let write = write.params.as_ref().unwrap();
-            assert_eq!(
-                STANDARD.decode(write["dataBase64"].as_str().unwrap())?,
-                expected_logs.as_bytes()
-            );
+            let data = |i: usize| STANDARD.decode(writes[i]["dataBase64"].as_str().unwrap());
+            assert_eq!(data(0)?, expected_logs.as_bytes());
+            assert!(data(1)?.ends_with(b"prior run"));
+            let path = writes[0]["path"].as_str().unwrap();
             assert_eq!(
                 upload.extra_log_files,
                 Some(vec![
                     PathBuf::from("existing-rollout.jsonl"),
-                    PathBuf::from(write["path"].as_str().unwrap())
+                    path.into(),
+                    PathBuf::from(path).with_file_name("tui-logs.txt"),
                 ])
             );
             assert_eq!(std::fs::read_dir(&tmp)?.count(), 0);
@@ -10602,12 +10491,8 @@ async fn feedback_submission_stages_logs_cleans_up_and_emits_error_history_cell(
     )
     .await;
 
-    let cell = match app_event_rx.try_recv() {
-        Ok(AppEvent::InsertHistoryCell(cell)) => cell,
-        other => panic!("expected feedback error history cell, saw {other:?}"),
-    };
     assert_eq!(
-        lines_to_single_string(&cell.display_lines(/*width*/ 120)),
+        next_history_message(&mut app_event_rx),
         "■ Failed to upload feedback: boom"
     );
     Ok(())
@@ -10643,7 +10528,7 @@ async fn local_feedback_saves_a_zip_with_only_consented_logs_and_never_uploads()
             Some("Review before sharing".into()),
             /*turn_id*/ None,
             if include_logs { SessionLogs } else { NoteOnly },
-            FeedbackDestination::LocalZip,
+            &FeedbackDestination::LocalZip,
         );
         feedback_upload::deliver_feedback(
             server.request_handle(),
@@ -10652,6 +10537,7 @@ async fn local_feedback_saves_a_zip_with_only_consented_logs_and_never_uploads()
             )),
             params,
             app.feedback.clone(),
+            Arc::new(directory.to_owned().into()),
             FeedbackDestination::LocalZip,
         )
     };
@@ -10930,7 +10816,7 @@ async fn backtrack_selection_preserves_selected_prompt_and_requests_branch() {
     let user_cell = |text: &str,
                      text_elements: Vec<TextElement>,
                      local_image_paths: Vec<PathBuf>,
-                     remote_image_urls: Vec<String>|
+                     remote_image_urls: Vec<Arc<str>>|
      -> Arc<dyn HistoryCell> {
         Arc::new(UserHistoryCell {
             presentation: Default::default(),
@@ -11011,7 +10897,7 @@ async fn backtrack_selection_preserves_selected_prompt_and_requests_branch() {
             &edited_text,
             edited_text_elements.clone(),
             edited_local_image_paths.clone(),
-            vec!["https://example.com/backtrack.png".to_string()],
+            vec![Arc::from("https://example.com/backtrack.png")],
         ),
         agent_cell("answer edited"),
     ];
@@ -11068,7 +10954,7 @@ async fn backtrack_selection_preserves_selected_prompt_and_requests_branch() {
                 placeholder: placeholder.to_string(),
                 path: edited_local_image_paths[0].clone(),
             }],
-            remote_image_urls: vec!["https://example.com/backtrack.png".to_string()],
+            remote_image_urls: vec![Arc::from("https://example.com/backtrack.png")],
             text_elements: edited_text_elements,
             mention_bindings: Vec::new(),
         },
@@ -11220,7 +11106,6 @@ async fn in_app_resume_session_cwd_without_metadata_is_non_fatal() -> Result<()>
         app.config.codex_home.join("config.toml"),
         "[tui]\nresume_cwd = \"session\"\n",
     )?;
-    app.state_db = None;
     let active_thread_id = app.chat_widget.thread_id();
     app.chat_widget.insert_str("keep this draft");
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
@@ -11514,7 +11399,6 @@ async fn in_app_resume_uses_configured_or_explicit_cwd() -> Result<()> {
                     &crate::AppServerTarget::Embedded,
                     Vec::new(),
                     LoaderOverrides::without_managed_config_for_tests(),
-                    /*state_db*/ None,
                     Arc::clone(&environment_manager),
                 )
                 .await?,
@@ -11682,23 +11566,18 @@ async fn remembered_current_cwd_stays_at_launch_across_in_app_resumes() -> Resul
             history_mode: None,
         });
     }
-    let state_db =
-        crate::init_state_db_for_app_server_target(&config, &crate::AppServerTarget::Embedded)
-            .await?;
     let mut app_server = Box::pin(crate::start_app_server_for_picker(
         backend_id,
         &config,
         &crate::AppServerTarget::Embedded,
         Vec::new(),
         LoaderOverrides::without_managed_config_for_tests(),
-        state_db.clone(),
         Arc::new(EnvironmentManager::default_for_tests()),
     ))
     .await?;
     let (mut app, _app_event_rx, _op_rx) = Box::pin(make_test_app_with_channels()).await;
     app.config = config;
     app.launch_cwd = launch_cwd.clone();
-    app.state_db = state_db;
     app.configure_test_session_quiet(test_thread_session(ThreadId::new(), active_cwd));
     let mut tui = crate::tui::test_support::make_test_tui()?;
 
@@ -11758,13 +11637,13 @@ async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_place_scenario
         (
             "turn-2",
             "selected prompt [Image #1]",
-            Some(vec!["https://example.com/backtrack.png".to_string()]),
+            Some(vec![Arc::from("https://example.com/backtrack.png")]),
             vec![PathBuf::from("/tmp/fake-image.png")],
         ),
         (
             "turn-3",
             "selected prompt [Image #1]",
-            Some(vec!["https://example.com/backtrack.png".to_string()]),
+            Some(vec![Arc::from("https://example.com/backtrack.png")]),
             vec![PathBuf::from("/tmp/fake-image.png")],
         ),
     ] {
@@ -11962,7 +11841,7 @@ async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_place_scenario
             placeholder: "[Image #1]".to_string(),
             path: PathBuf::from("/tmp/fake-image.png"),
         }],
-        remote_image_urls: vec!["https://example.com/backtrack.png".to_string()],
+        remote_image_urls: vec![Arc::from("https://example.com/backtrack.png")],
         text_elements: Vec::new(),
         mention_bindings: Vec::new(),
     };
@@ -12248,6 +12127,7 @@ async fn replay_thread_snapshot_replays_turn_history_in_order() {
                             }],
                         }),
                         ThreadItem::untimed(ThreadItemPayload::AgentMessage {
+                            file_environment: None,
                             moderation: None,
                             id: "assistant-2".to_string(),
                             text: "done".to_string(),
@@ -12255,6 +12135,7 @@ async fn replay_thread_snapshot_replays_turn_history_in_order() {
                             memory_citation: None,
                             delivery: None,
                             questions: None,
+                            intelligent_ui: None,
                         }),
                     ],
                     status: TurnStatus::Completed,

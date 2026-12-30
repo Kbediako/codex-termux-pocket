@@ -3,6 +3,7 @@
 use super::AppServerSession;
 use super::AppServerStartedThread;
 use super::HistoryHydrationScope;
+use super::ResumeClaim;
 use super::ResumeModelSettings;
 use super::ThreadHistorySupport;
 use super::ThreadParamsMode;
@@ -201,6 +202,7 @@ impl AppServerSession {
         thread_id: ThreadId,
         model_settings: ResumeModelSettings,
         scope: HistoryHydrationScope<'static>,
+        fork_parent: Option<ThreadId>,
     ) -> Result<PreparedNavigation> {
         let visible = scope == HistoryHydrationScope::VisibleCloud;
         let (ThreadParamsMode::Cloud, AppServerRequestHandle::Cloud(handle)) =
@@ -228,6 +230,16 @@ impl AppServerSession {
         }
         .map_err(|err| bootstrap_request_error("thread/resume failed during TUI bootstrap", err))?;
         Self::validate_thread_response(&response.thread, thread_id)?;
+        if let Some(parent) = fork_parent {
+            let thread = &response.thread;
+            let source = thread.forked_from_id.as_ref();
+            color_eyre::eyre::ensure!(
+                source.is_none_or(|id| id == &parent.to_string())
+                    && !thread.ephemeral
+                    && thread.attached_to_thread_id.is_none(),
+                "Cloud did not return an independent fork of {parent}."
+            );
+        }
         let load = Self::load_cloud_history(
             self.request_view(),
             response,
@@ -331,7 +343,7 @@ impl AppServerSession {
         // A catalog default or Fast opt-out here would suppress restoration of the saved tier.
         launch.service_tier = super::launch_overrides::launch_tier(&config.config_layer_stack)
             .and_then(|tier| {
-                self.request_service_tier(Some(&tier), model, config.features.get(), local_settings)
+                self.request_service_tier(Some(&tier), model, &config, local_settings)
             });
         let mut params = thread_resume_params_from_config(
             launch,
@@ -354,7 +366,7 @@ impl AppServerSession {
         };
         if self.thread_params_mode().settings_owner() == ThreadSettingsOwner::Client {
             self.thread_tool_transport()
-                .configure_mcp(&mut params.config);
+                .configure_mcp(&mut params.config, Some(thread_id));
         }
         let paginated = self.history_support == ThreadHistorySupport::Paginated;
         let cached_legacy = paginated
@@ -433,6 +445,8 @@ impl AppServerSession {
         }
         let request_id = self.next_request_id();
         let exclude_turns = params.exclude_turns;
+        // A failed background resume may still be releasing this connection's subscription.
+        let mut subscribed = self.resume_locks.for_thread(thread_id).lock_owned().await;
         let resume_response = self
             .request_handle
             .request_typed(ClientRequest::ThreadResume {
@@ -464,6 +478,11 @@ impl AppServerSession {
             }
         };
         // The server subscribed this connection even if we reject the payload.
+        if !self.preparing_saved_chat {
+            *subscribed = ResumeClaim::Foreground;
+        } else if *subscribed == ResumeClaim::Unclaimed {
+            *subscribed = ResumeClaim::SavedChat;
+        }
         if let Some(subscribed) = &mut self.attachment_subscribed {
             *subscribed = true;
         }

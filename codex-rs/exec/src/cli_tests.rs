@@ -17,6 +17,24 @@ fn cloud_exec_rejects_unsupported_options_before_starting_a_thread() {
 }
 
 #[test]
+fn cloud_exec_keeps_explicit_effort_out_of_config_overrides() {
+    let thread = uuid::Uuid::nil().to_string();
+    for (cmd, level) in [(vec![], "high"), (vec!["resume", &thread], "disabled")] {
+        let args = ["codex-exec", "--cloud", "--effort", level];
+        let mut cli = Cli::parse_from(args.into_iter().chain(cmd).chain(["hello"]));
+        cli.apply_conversation_options().unwrap();
+        crate::remote::validate_cloud(&cli).unwrap();
+        assert_eq!(cli.conversation.effort.as_ref().unwrap().as_str(), level);
+
+        cli.config_overrides.raw_overrides = vec!["model_reasoning_effort=low".into()];
+        cli.apply_conversation_options().unwrap();
+        assert!(crate::remote::validate_cloud(&cli).is_err());
+    }
+    let mut typo = Cli::parse_from(["codex-exec", "--cloud", "--effort", "hgh"]);
+    assert!(typo.apply_conversation_options().is_err());
+}
+
+#[test]
 fn resume_parses_prompt_after_global_flags() {
     const PROMPT: &str = "echo resume-with-global-flags-after-subcommand";
     let cli = Cli::parse_from([
@@ -165,6 +183,40 @@ fn worktree_flag_is_accepted_before_fork_subcommand() {
 
     assert!(cli.worktree);
     assert!(matches!(cli.command, Some(Command::Fork(_))));
+}
+
+#[test]
+fn prompt_options_require_a_local_exec_prompt_resume_or_fork() {
+    let message = |flag, value| {
+        let [cloud, remote, review] = [
+            vec!["--cloud", flag, value, "hello"],
+            vec!["--remote", "unix://", "resume", "--last", flag, value],
+            vec![flag, value, "review", "--uncommitted"],
+        ]
+        .map(|args| {
+            let mut cli = Cli::parse_from(std::iter::once("codex-exec").chain(args));
+            cli.apply_launch_flags().unwrap_err().to_string()
+        });
+        assert_eq!(remote, cloud);
+        assert_eq!(review, cloud);
+        cloud
+    };
+    insta::assert_snapshot!(message("--approvals-reviewer", "user"), @"--approvals-reviewer requires a local exec prompt, resume, or fork");
+    insta::assert_snapshot!(message("--web-search", "disabled"), @"--web-search requires a local exec prompt, resume, or fork");
+}
+
+#[test]
+fn reviewer_option_rejects_the_auto_review_preset() {
+    let mut cli = Cli::try_parse_from([
+        "codex-exec",
+        "--approve-for-me",
+        "fork",
+        "session-id",
+        "--approvals-reviewer",
+        "user",
+    ])
+    .unwrap();
+    assert!(cli.apply_launch_flags().is_err());
 }
 
 #[test]

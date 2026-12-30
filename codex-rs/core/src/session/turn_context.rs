@@ -18,6 +18,7 @@ use crate::shell_snapshot::ShellSnapshot;
 use crate::shell_snapshot::ShellSnapshotFile;
 use crate::shell_snapshot::ShellSnapshotSandbox;
 use crate::skills::HostSkillDiscovery;
+use crate::state::RunningTurn;
 use crate::tools::sandboxing::configured_windows_sandbox_selection;
 use crate::tools::sandboxing::executor_windows_sandbox_selection;
 use crate::turn_metadata::TurnGitEnrichment;
@@ -80,6 +81,7 @@ pub(crate) struct ShellSnapshotCacheKey {
 
 #[derive(Clone)]
 pub(crate) struct TurnEnvironment {
+    pub(crate) inherited_offline: bool,
     pub(crate) selection: TurnEnvironmentSelection,
     pub(crate) config_origin: EnvironmentConfigOrigin,
     pub(crate) attachment: Arc<EnvironmentAttachment>,
@@ -119,6 +121,7 @@ impl TurnEnvironment {
     ) -> Self {
         debug_assert!(matches!(selection.config, EnvironmentConfigState::Ready(_)));
         Self {
+            inherited_offline: false,
             selection,
             config_origin,
             attachment,
@@ -404,8 +407,10 @@ pub struct TurnContext {
     /// Thread-owned plugin selection captured when this turn was admitted.
     pub(crate) disabled_plugin_ids: Vec<String>,
     pub(super) active_host_plugin_identities: Option<Vec<PluginIdentity>>,
-    /// Settings for the next step; environments are owned by `ThreadEnvironments`.
-    pub(super) next_step_settings: ArcSwap<ResolvedStepSettings>,
+    /// Settings for the next step. Environments are owned by `ThreadEnvironments`.
+    /// Exposing the `ArcSwap` would let any caller with `&TurnContext` write without
+    /// the active-turn lock. Use `publish_next_step_settings` with `&mut RunningTurn`.
+    next_step_settings: ArcSwap<ResolvedStepSettings>,
     /// Turn-wide telemetry; model-attributed step work should use `StepContext::session_telemetry`.
     pub(crate) session_telemetry: SessionTelemetry,
     pub(crate) provider: SharedModelProvider,
@@ -465,7 +470,24 @@ enum TurnContextBuildMode {
     InjectItems,
 }
 
+/// Publish under the active-turn lock without changing settings already captured by a step.
+pub(super) fn publish_next_step_settings(
+    running: &mut RunningTurn,
+    settings: ResolvedStepSettings,
+) {
+    running
+        .turn_context
+        .next_step_settings
+        .store(Arc::new(settings));
+}
+
 impl TurnContext {
+    /// Model views share a turn store. Recovery gets a fresh store even if it
+    /// reuses the public turn ID.
+    pub(crate) fn same_execution(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.extension_data, &other.extension_data)
+    }
+
     pub(crate) fn park_initial_input(&self, input: Vec<TurnInput>) {
         let previous = self.extension_data.insert(PendingInitialInput(input));
         debug_assert!(previous.is_none());
@@ -656,6 +678,15 @@ impl TurnContext {
     /// The noninteractive exec client cancels all elicitations.
     pub(crate) fn supports_elicitation(&self) -> bool {
         self.app_server_client_name.as_deref() != Some("codex_exec")
+    }
+
+    pub(super) fn next_step_settings(&self) -> Arc<ResolvedStepSettings> {
+        self.next_step_settings.load_full()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_next_step_settings_for_test(&self, settings: Arc<ResolvedStepSettings>) {
+        self.next_step_settings.store(settings);
     }
 
     /// Captures current model metadata without preparing a step.
@@ -1195,13 +1226,22 @@ impl Session {
         skills_snapshot: HostSkillsSnapshot,
     ) -> TurnContext {
         let model_info = &step_settings.model_info;
-        let session_telemetry_for_context = step_settings.telemetry(session_telemetry);
+        let session_telemetry_for_context = step_settings
+            .telemetry(session_telemetry)
+            .with_app_server_client(
+                session_configuration.app_server_client_name.clone(),
+                session_configuration.app_server_client_version.clone(),
+            );
         let session_source = session_configuration.session_source.clone();
         let available_models = models_manager.try_list_models().unwrap_or_default();
 
         let mut per_turn_config = per_turn_config;
+        if let Some(budget) = super::token_budget::model_defaults(&per_turn_config, model_info) {
+            super::token_budget::apply_model_defaults(&mut per_turn_config, budget);
+        }
         let use_model_token_budget_defaults = self.isolation != SessionIsolation::Explicit
             && per_turn_config.features.enabled(Feature::TokenBudget)
+            && per_turn_config.tool_registry.notes.enabled != Some(false)
             && !has_explicit_settings(&per_turn_config);
         let mut configured_token_budget = per_turn_config.token_budget.take();
         // Both the config layers and the model catalog can supply instruction text.
@@ -1219,10 +1259,14 @@ impl Session {
             use_model_token_budget_defaults,
             model_info,
         );
-        if per_turn_config
+        let persistent = per_turn_config
             .features
-            .persistent_execution_enabled(step_settings.reasoning_effort())
-        {
+            .persistent_execution_enabled(step_settings.reasoning_effort());
+        let cost_defaults = per_turn_config.current_time_reminder.is_none()
+            && per_turn_config.rollout_budget.is_none()
+            && !session_configuration.root_capabilities_restricted
+            && super::time_reminder::persistent_cost_budget(&step_settings).is_some();
+        if persistent || cost_defaults {
             super::time_reminder::apply_persistent_defaults(&mut per_turn_config);
         }
         per_turn_config.service_tier = step_settings.service_tier.clone();
@@ -1269,6 +1313,9 @@ impl Session {
             session_configuration.turn_extension_init.clone(),
         ));
         extension_data.insert(skills_snapshot);
+        if cost_defaults {
+            extension_data.insert(super::time_reminder::DefaultCostCadence);
+        }
         TurnContext {
             sub_id,
             history_sequence_at_start: 0,
@@ -1551,9 +1598,17 @@ impl Session {
                 snapshot: Arc::new(snapshot),
             })
         };
+        // Consecutive turns with unchanged metadata share a selection. A live switch
+        // creates a new selection even when returning to a previously used model.
+        let model_info = self
+            .services
+            .thread_extension_data
+            .get::<CatalogModel>()
+            .filter(|selected| **selected == model_info)
+            .unwrap_or_else(|| Arc::new(model_info));
         let step_settings = Arc::new(ResolvedStepSettings::new(
             Arc::clone(&session_configuration.step_settings),
-            Arc::new(model_info),
+            model_info,
             &self.features,
         ));
         let mut turn_context: TurnContext = self.make_turn_context(
@@ -1611,7 +1666,7 @@ impl Session {
         turn_context.prompt_cache_ttl = options.prompt_cache_ttl;
         turn_context.cyber_access_program =
             cyber_access_program::for_provider(&turn_context.config, options.cyber_access_program);
-        if let Some(program) = ContinuationCyberAccessProgram::capture(self, &turn_context) {
+        if let Some(program) = ContinuationCyberAccessProgram::capture(&turn_context) {
             turn_context.extension_data.insert(program);
         }
         if let Some(admission) = options.daybreak_admission {

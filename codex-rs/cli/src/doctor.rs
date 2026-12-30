@@ -994,6 +994,7 @@ fn doctor_install_context(current_exe: Option<&Path>) -> InstallContext {
         InstallContext {
             method: InstallMethod::Other,
             package_layout: None,
+            executable_stamp: None,
         }
     } else {
         InstallContext::current().clone()
@@ -3413,7 +3414,10 @@ mod tests {
             },
             ApiError::AccessProgramNotEnabled { message: message() },
             ApiError::StrongSessionRequired { message: message() },
-            ApiError::CyberPolicy { message: message() },
+            ApiError::CyberPolicy {
+                message: message(),
+                context: Box::default(),
+            },
             ApiError::BioPolicy { message: message() },
             ApiError::MisalignmentPolicyViolation {
                 message: message(),

@@ -30,6 +30,7 @@ async fn cloud_voice_start_waits_off_ui_and_can_be_canceled() -> Result<()> {
         thread_id,
         attempt_id: 1,
         result: Ok(crate::realtime_call::CreatedCall {
+            live_call: None,
             call_id: "rtc_fixture".into(),
             voice_session_id: uuid::Uuid::new_v4(),
             answer_sdp: String::from("v=0\r\n").into(),
@@ -43,7 +44,8 @@ async fn cloud_voice_start_waits_off_ui_and_can_be_canceled() -> Result<()> {
         start.operation,
         codex_app_server_client::CloudOperation::Request(request)
             if matches!(&*request, codex_app_server_protocol::ClientRequest::ThreadRealtimeStart { params, .. }
-                if params.thread_id == thread_id.to_string())
+                if params.thread_id == thread_id.to_string()
+                    && params.client_managed_handoffs == Some(false))
     ));
     app.chat_widget.stop_realtime_conversation();
     let stop = AppEvent::CodexOp(ops.try_recv()?);

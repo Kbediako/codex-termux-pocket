@@ -49,7 +49,7 @@ async fn session_lookup_distinguishes_missing_and_unreadable_rollouts() -> color
         .await
         .expect_err("unreadable session metadata");
     let message = err.to_string().replace(path.to_str().unwrap(), "<rollout>");
-    insta::assert_snapshot!(message, @"thread/read failed: failed to read thread: thread-store internal error: failed to read session metadata <rollout>: thread-store internal error: failed to read session metadata <rollout>: rollout at <rollout> is empty (code -32603)");
+    insta::assert_snapshot!(message, @"thread/read failed: failed to read thread: thread-store internal error: failed to read session metadata <rollout>: rollout at <rollout> is empty (code -32603)");
 
     let current = ThreadId::new();
     app.bind_thread_view(Some(current));
@@ -65,6 +65,106 @@ async fn session_lookup_distinguishes_missing_and_unreadable_rollouts() -> color
     assert_eq!(app.active_thread_id(), Some(current));
     assert!(next_history_message(&mut events).contains("thread/read failed"));
     server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn interactive_named_resume_waits_for_the_source_turn_and_keeps_approvals_live() -> Result<()>
+{
+    // With a remembered directory the first interactive step is folder consent.
+    for settings in ["", "[tui]\nresume_cwd = 'session'\n"] {
+        let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+        std::fs::write(&app.local_settings.user_config_path, settings)?;
+        let destination = tempdir()?;
+        crate::legacy_core::config::set_project_trust_level(
+            app.config.codex_home.as_path(),
+            destination.path(),
+            codex_protocol::config_types::TrustLevel::Untrusted,
+        )
+        .map_err(std::io::Error::other)?;
+        let id = crate::tests::write_session_rollout(
+            app.config.codex_home.as_path(),
+            "2025-01-02T10-00-00",
+            "2025-01-02T10:00:00Z",
+            "saved session",
+            &app.config.model_provider_id,
+            destination.path(),
+        )?;
+        let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        let source = ThreadId::new();
+        app.configure_test_session_quiet(test_thread_session(source, app.config.cwd.to_path_buf()));
+        app.chat_widget.handle_server_notification(
+            turn_started_notification(source, "turn"),
+            /*replay_kind*/ None,
+        );
+        app.chat_widget.insert_str("another draft");
+        let resume = AppEvent::ResumeSessionByIdOrName(id.to_string());
+        Box::pin(app.handle_event(&mut tui, &mut server, resume)).await?;
+        assert_eq!(
+            app.chat_widget.thread_id(),
+            Some(source),
+            "settings {settings:?}"
+        );
+        assert_eq!(
+            app.chat_widget.queued_user_message_texts(),
+            [format!("/resume {id}")]
+        );
+        let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 100);
+        let queued = rendered
+            .lines()
+            .find(|line| line.contains("/resume"))
+            .expect("queued resume is visible")
+            .trim()
+            .replace(&id.to_string(), "<target>");
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(queued, @"↳ /resume <target>");
+        }
+
+        assert!(app.chat_widget.queue_user_message_with_options(
+            "later message".into(),
+            crate::bottom_pane::QueuedInputAction::Plain,
+            Vec::new(),
+        ));
+        let request = exec_approval_request(source, "turn", "call", /*approval_id*/ None);
+        app.threads
+            .pending_app_server_requests
+            .note_server_request(&request);
+        app.handle_thread_event_now(ThreadBufferedEvent::Request(Box::new(request)));
+        assert!(app.chat_widget.has_active_view());
+        app.chat_widget.handle_key_event(KeyCode::Char('y').into());
+        let response =
+            std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+                AppEvent::SubmitThreadOp { thread_id, .. } => Some(thread_id),
+                _ => None,
+            });
+        assert_eq!(response, Some(source));
+        app.chat_widget.handle_server_notification(
+            turn_completed_notification(source, "turn", TurnStatus::Completed),
+            /*replay_kind*/ None,
+        );
+        let mut attempts = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                AppEvent::ResumeSessionByIdOrName(target) => {
+                    attempts.push(target);
+                    assert!(!app.chat_widget.maybe_send_next_queued_input());
+                }
+                // No switch on cancellation. Let the scoped release reach the original chat.
+                release @ AppEvent::ResumeQueuedInput(_) => {
+                    Box::pin(app.handle_event(&mut tui, &mut server, release)).await?;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(attempts, [id.to_string()]);
+        assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        assert_eq!(
+            app.chat_widget.composer_text_with_pending(),
+            "another draft"
+        );
+        server.shutdown().await?;
+    }
     Ok(())
 }
 
@@ -423,11 +523,16 @@ async fn cloud_fresh_session_refreshes_account_without_project_config() -> Resul
         let (mut app, mut events, _ops) = make_test_app_with_channels().await;
         app.app_server_target = AppServerTarget::Cloud;
         app.local_settings.tui.show_tooltips = false;
-        *app.model_catalog.provider_write.lock().await = provider_may_have_changed;
+        if provider_may_have_changed {
+            *app.model_catalog.provider_write.lock().await =
+                crate::model_catalog::ProviderChange::Unconfirmed;
+        }
         let id = ThreadId::new();
         let mut session = test_thread_session(id, app.config.cwd.to_path_buf());
         session.model_provider_id = provider.into();
         let prepared = PreparedFreshSession {
+            provider_fallback: None,
+            provider_warning: None,
             thread: Box::new(crate::app::agents_overview::tests::overview_thread(
                 id,
                 /*parent_thread_id*/ None,
@@ -519,7 +624,7 @@ async fn cloud_fresh_session_refreshes_account_without_project_config() -> Resul
             .join("\n");
         insta::allow_duplicates! {
             insta::assert_snapshot!(normalize_snapshot_paths(history).trim(), @"
-            >_ OpenAI Codex (v0.0.0)
+            >_ OpenAI Codex (v0.181.0-alpha.34)
                  /tmp/project
             ");
         }
@@ -558,7 +663,8 @@ async fn new_session_on_same_provider_preserves_quota_and_pending_recovery() -> 
         endpoint: crate::resolve_remote_addr("ws://127.0.0.1:4500")?,
     };
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    *app.model_catalog.provider_write.lock().await = true;
+    *app.model_catalog.provider_write.lock().await =
+        crate::model_catalog::ProviderChange::Unconfirmed;
     Box::pin(app.start_fresh_session(
         &mut tui,
         &mut server,
@@ -1157,7 +1263,7 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
                     client_home.path().display().to_string()
                 } else {
                     server_config.cwd.display().to_string()
-                }, "includeLayers": true})],
+                }, "includeLayers": true, "excludeOrigins": null})],
         );
         if explicit.starts_with("shadowed") {
             assert!(starts[0]["config"].get("model_reasoning_effort").is_none());
@@ -1959,6 +2065,7 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
         .thread_read(resumed_id, /*include_turns*/ false)
         .await?;
     app.claim_thread_owner(destination_id.thread(resumed_id))?;
+    app.threads.overview.established_tasks.insert(resumed_id);
     app.threads
         .overview
         .threads
@@ -2747,7 +2854,7 @@ async fn replacement_preserves_remote_launch_paths_and_older_servers() -> Result
         .await;
         assert_eq!(
             recorded_params(&requests, "config/read"),
-            vec![serde_json::json!({"cwd": ".", "includeLayers": true}),]
+            vec![serde_json::json!({"cwd": ".", "includeLayers": true, "excludeOrigins": null}),]
         );
         let starts = recorded_params(&requests, "thread/start");
         assert_eq!(starts.len(), 1);
@@ -2864,6 +2971,8 @@ async fn fresh_session_saves_input_restored_by_a_queued_interrupt() -> Result<()
     let mut session = test_thread_session(ThreadId::new(), cwd);
     session.model_provider_id = app.chat_widget.quota_provider_id().to_owned();
     let prepared = PreparedFreshSession {
+        provider_fallback: None,
+        provider_warning: None,
         thread: Box::new(crate::app::agents_overview::tests::overview_thread(
             session.thread_id,
             /*parent_thread_id*/ None,
@@ -3577,5 +3686,16 @@ async fn cloud_switch_wait_displays_pending_submission_hint() -> Result<()> {
     let _ = finish_failed_cloud_switch(&mut app, &mut tui, tokio_stream::empty()).await;
     assert!(!app.chat_widget.cloud_submission_pending());
     assert_eq!(app.chat_widget.composer_text_with_pending(), "/plan it");
+    tui.pause_events();
+    app.app_server_target = AppServerTarget::Cloud;
+    app.chat_widget.thread_params_mode = crate::ThreadParamsMode::Cloud;
+    app.chat_widget.fork_in_progress = true;
+    let fork = std::future::pending::<Result<()>>();
+    let wait = cloud_switch_wait::wait_for_fork(&mut app, &mut tui, fork);
+    assert!(futures::poll!(std::pin::pin!(wait)).is_pending());
+    let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 80);
+    insta::assert_snapshot!(rendered.lines().find(|line| line.contains("Forking")).unwrap().trim(), @"Forking conversation…");
+    app.chat_widget.show_external_writer_thread();
+    insta::assert_snapshot!(render_bottom_popup(&app.chat_widget, /*width*/ 80).trim(), @"Forking conversation…");
     Ok(())
 }
